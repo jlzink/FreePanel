@@ -245,7 +245,7 @@ ROLES = {"user": 0, "reseller": 1, "admin": 2}
 
 
 def log_audit(ctx, action, args, ok=True):
-    hidden = ("password", "current", "code", "key", "cert", "chain", "content", "token", "env", "rclone_conf", "secret")
+    hidden = ("password", "current", "code", "key", "cert", "chain", "content", "token", "env", "rclone_conf", "secret", "relay_password")
     d = {k: ("***" if k in hidden else v) for k, v in (args or {}).items()}
     ex("INSERT INTO audit(ts,actor,account,action,detail,ip,ok) VALUES(?,?,?,?,?,?,?)", int(time.time()),
        "root (cli)" if ctx.root else (ctx.actor or {}).get("username", "-"), (ctx.user or {}).get("username", "-"),

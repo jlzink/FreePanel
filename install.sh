@@ -188,6 +188,15 @@ X
 chown root:www-data /etc/roundcube/freepanel.inc.php; chmod 640 /etc/roundcube/freepanel.inc.php
 grep -q freepanel.inc.php /etc/roundcube/config.inc.php || echo "include '/etc/roundcube/freepanel.inc.php';" >>/etc/roundcube/config.inc.php
 
+# Roundcube's cleanup jobs need the same array_first() workaround as its PHP pool below
+for j in gc cleandb; do
+  if [ -f /usr/lib/systemd/system/roundcube-$j.service ]; then
+    mkdir -p /etc/systemd/system/roundcube-$j.service.d
+    printf '[Service]\nExecStart=\nExecStart=/usr/bin/php -d disable_functions=array_first /usr/share/roundcube/bin/%s.sh\n' $j >/etc/systemd/system/roundcube-$j.service.d/freepanel.conf
+  fi
+done
+systemctl daemon-reload; systemctl reset-failed roundcube-gc.service roundcube-cleandb.service 2>/dev/null || true
+
 # Webmail gets its own PHP pool. PHP 8.5 added array_first(), which Ubuntu's Roundcube also defines; disabling the
 # built-in one lets Roundcube define its own. On other PHP versions this has no effect.
 rm -f /etc/php/*/fpm/pool.d/freepanel-webmail.conf
@@ -231,7 +240,7 @@ echo "$HOST" >/etc/mailname
 postconf -e "myhostname = $HOST" 'myorigin = $myhostname' 'mydestination = $myhostname, localhost' 'mynetworks = 127.0.0.0/8 [::1]/128' 'inet_interfaces = all' 'inet_protocols = all' \
   'alias_maps = texthash:/etc/aliases' 'alias_database =' 'recipient_delimiter = +' 'message_size_limit = 52428800' 'mailbox_size_limit = 0' 'virtual_mailbox_limit = 0' 'biff = no' 'smtpd_banner = $myhostname ESMTP' 'disable_vrfy_command = yes' \
   'virtual_mailbox_domains = texthash:/etc/postfix/freepanel/domains' 'virtual_mailbox_maps = texthash:/etc/postfix/freepanel/mailboxes' 'virtual_alias_maps = texthash:/etc/postfix/freepanel/aliases' 'virtual_transport = lmtp:unix:private/dovecot-lmtp' \
-  'smtpd_tls_cert_file = /etc/freepanel/ssl/server.crt' 'smtpd_tls_key_file = /etc/freepanel/ssl/server.key' 'smtpd_tls_security_level = may' 'smtp_tls_security_level = may' 'smtp_tls_CApath = /etc/ssl/certs' 'smtpd_tls_mandatory_protocols = >=TLSv1.2' 'smtpd_tls_auth_only = yes' \
+  'smtpd_tls_cert_file = /etc/freepanel/ssl/server.crt' 'smtpd_tls_key_file = /etc/freepanel/ssl/server.key' 'smtpd_tls_security_level = may' 'smtp_tls_CApath = /etc/ssl/certs' 'smtpd_tls_mandatory_protocols = >=TLSv1.2' 'smtpd_tls_auth_only = yes' \
   'smtpd_sasl_type = dovecot' 'smtpd_sasl_path = private/auth' 'smtpd_sasl_auth_enable = no' 'smtpd_helo_required = yes' \
   'smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination' 'smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, reject_non_fqdn_recipient' 'smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, reject_unknown_sender_domain' \
   'smtpd_sender_login_maps = texthash:/etc/postfix/freepanel/aliases' 'smtpd_milters = inet:127.0.0.1:11332' 'non_smtpd_milters = inet:127.0.0.1:11332' 'milter_default_action = accept' 'milter_protocol = 6' 'smtpd_policy_service_default_action = DUNNO'

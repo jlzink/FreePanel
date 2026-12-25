@@ -1,6 +1,6 @@
 """End-to-end tests against an installed panel. Run as root ON a disposable test server: python3 e2e.py [section ...]
 Each section makes its own hosting account, so sections can run side by side."""
-import base64, ftplib, hashlib, hmac, http.client, imaplib, json, os, re, smtplib, socket, ssl, struct, subprocess, sys, time, traceback, urllib.parse
+import base64, ftplib, hashlib, hmac, http.client, imaplib, json, os, re, smtplib, socket, ssl, struct, subprocess, sys, threading, time, traceback, urllib.parse
 from email.message import EmailMessage
 CTX = ssl._create_unverified_context(); PW = "Test-Passw0rd-1"; UPW = "Tenant-Passw0rd-2"
 IP = subprocess.run("ip -4 -o addr show eth0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'", shell=True, capture_output=True, text=True).stdout.strip()
@@ -214,6 +214,7 @@ def t_mail(ad):
     s = smtplib.SMTP(IP, 25, timeout=20); s.ehlo("x.test"); s.mail("a@example.com"); c, _ = s.rcpt("victim@example.org"); ok("not an open relay", c >= 500, c); c, _ = s.rcpt("nosuch@mail1.test"); ok("unknown address rejected", c >= 500, c); s.close()
     try: s = smtplib.SMTP("127.0.0.1", 587, timeout=20); s.ehlo("x"); s.login("bob@mail1.test", "Mail-Passw0rd-1"); ok("no sign-in without TLS", False)
     except (smtplib.SMTPException, OSError): ok("no sign-in without TLS", True)
+    s.close()
     p.do("mail.forward_add", domain_id=d, local="sales", dest="amy@mail1.test"); p.do("mail.list_save", domain_id=d, local="team", members="amy@mail1.test\naway@mail1.test"); p.do("mail.domain", domain_id=d, catchall="bob@mail1.test"); time.sleep(1)
     send("bob@mail1.test", "sales@mail1.test", "to-forwarder"); ok("forwarder", box("amy@mail1.test", want="to-forwarder")); send("bob@mail1.test", "team@mail1.test", "to-list"); ok("mailing list", box("amy@mail1.test", want="to-list") and box("away@mail1.test", want="to-list")); send("amy@mail1.test", "whatever@mail1.test", "to-catchall", user="amy@mail1.test"); ok("catch-all", box("bob@mail1.test", want="to-catchall")); ok("catch-all leaves real mailboxes alone", "to-forwarder" not in box("bob@mail1.test", want="to-catchall"))
     M = {x["local"]: x for x in p.do("mail.list")["mailboxes"]}; p.do("mail.filter_add", id=M["amy"]["id"], field="subject", op="contains", value='in"voice', action="folder", arg="Bills"); send("bob@mail1.test", "amy@mail1.test", 'in"voice 7'); ok("filter to folder", box("amy@mail1.test", "Bills", 'in"voice 7'))
@@ -239,6 +240,63 @@ def t_mail(ad):
     ad.do("admin.settings_save", ip6=""); ok("back to IPv4 only", via() == {"ipv4"}, via())
 
 
+class Relay:
+    """A small mail relay that wants TLS and a password, standing in for services such as a provider's smart host."""
+    def __init__(self, d):
+        import socketserver
+        sh("cd %s && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj /CN=FreePanel-test-CA -addext keyUsage=critical,keyCertSign,cRLSign && openssl req -newkey rsa:2048 -nodes -keyout r.key -out r.csr -subj /CN=relay.panel.test && printf 'subjectAltName=DNS:relay.panel.test\\nauthorityKeyIdentifier=keyid\\n' >x && openssl x509 -req -in r.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile x -out r.crt" % d)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(d + "/r.crt", d + "/r.key"); got = self.got = []
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                c = self.request; f = c.makefile("rb"); sec = user = None; say = lambda x: c.sendall(x.encode() + b"\r\n"); say("220 relay.panel.test ESMTP")
+                while l := f.readline():
+                    w = l.decode("utf-8", "replace").split(); v = (w or [""])[0].upper()
+                    if v == "EHLO": say("250-relay.panel.test\r\n250 " + ("AUTH PLAIN LOGIN" if sec else "STARTTLS"))
+                    elif v == "STARTTLS": say("220 go"); c = tls.wrap_socket(c, server_side=True); f = c.makefile("rb"); sec = True
+                    elif v == "AUTH":
+                        def ask(q): say("334 " + base64.b64encode(q).decode()); return f.readline().strip()
+                        if w[1].upper() == "LOGIN": who = [base64.b64decode(w[2] if len(w) > 2 else ask(b"Username:")), base64.b64decode(ask(b"Password:"))]
+                        else: who = base64.b64decode(w[2] if len(w) > 2 else ask(b"")).split(b"\0")[1:]
+                        self.server.used.add(w[1].upper()); good = who == [b"relayuser", b"Relay key#1"]; user = "relayuser" if good else None; say("235 ok" if good else "535 no")
+                    elif v == "DATA":
+                        say("354 go"); m = b""
+                        while (x := f.readline()) not in (b".\r\n", b""): m += x
+                        got.append((bool(sec), user, m.decode("utf-8", "replace"))); say("250 ok")
+                    elif v == "QUIT": say("221 bye"); return
+                    else: say("250 ok" if user or v in ("RSET", "NOOP") else "530 sign in first")
+        socketserver.ThreadingTCPServer.allow_reuse_address = True; self.srv = socketserver.ThreadingTCPServer(("127.0.0.1", 2587), H); self.srv.used = set(); self.srv.daemon_threads = True; self.srv.handle_error = lambda *a: None
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+def t_relay(ad):
+    import tempfile
+    CA = "/usr/local/share/ca-certificates/freepanel-test.crt"; d = tempfile.mkdtemp(); r = Relay(d); p = account(ad, "trelay", "relay1.test"); [p.do("mail.create", domain_id=p.main, local=l, password="Mail-Passw0rd-1", quota_mb=50) for l in ("bob", "amy")]
+    good = dict(relay_host="relay.panel.test", relay_port=2587, relay_user="relayuser", relay_password="Relay key#1"); conf = lambda k: sh("postconf -h " + k).stdout.strip()
+    def send(to, subj):
+        m = EmailMessage(); m["From"] = "bob@relay1.test"; m["To"] = to; m["Subject"] = subj; m["Date"] = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime()); m["Message-ID"] = "<%s@relay1.test>" % os.urandom(8).hex(); m.set_content("hello")
+        s = smtplib.SMTP("127.0.0.1", 587, timeout=30); s.starttls(context=CTX); s.login("bob@relay1.test", "Mail-Passw0rd-1"); s.send_message(m); s.quit()
+    def wait(f, n=40):
+        for _ in range(n):
+            if x := f(): return x
+            time.sleep(.5)
+    sh("grep -q relay.panel.test /etc/hosts || echo 127.0.0.1 relay.panel.test >>/etc/hosts; cp /etc/hosts /var/spool/postfix/etc/hosts; postconf -e smtp_host_lookup=dns,native")
+    try:
+        e = ad("admin.relay_save", **good); ok("relay with an untrusted certificate refused", "certificate" in str(e.get("error")), e)
+        sh("cp %s/ca.crt %s; update-ca-certificates" % (d, CA)); e = ad("admin.relay_save", **dict(good, relay_password="wrong-key")); ok("wrong relay password refused", "did not accept" in str(e.get("error")), e); ok("nothing saved after a refusal", not ad.do("admin.settings")["relay_host"] and conf("relayhost") == "")
+        e = ad("admin.relay_save", **dict(good, relay_port=2588)); ok("unreachable relay refused", "Could not connect" in str(e.get("error")), e); ok("hosting accounts can't set a relay", "error" in p("admin.relay_save", **good))
+        ad.do("admin.relay_save", **good); s = ad.do("admin.settings"); ok("relay saved", s["relay_host"] == "relay.panel.test" and s["relay_password_set"] and conf("relayhost") == "[relay.panel.test]:2587" and conf("smtp_tls_security_level") == "secure", s)
+        ok("relay password stays private", "Relay key#1" not in json.dumps(s) and "0" == sh("sqlite3 /var/lib/freepanel/panel.db 'select 1' >/dev/null 2>&1; python3 -c \"import sqlite3;print(sqlite3.connect('/var/lib/freepanel/panel.db').execute('select count(*) from audit where detail like ?',('%Relay key%',)).fetchone()[0])\"").stdout.strip() and sh("stat -c '%a %U' /etc/postfix/freepanel/relay").stdout.strip() == "600 root")
+        send("someone@outside.example.net", "through-relay"); m = wait(lambda: next((x for x in r.got if "through-relay" in x[2]), None)); ok("outgoing mail goes through the relay, encrypted and signed in", m and m[0] and m[1] == "relayuser", sh("journalctl -t postfix/smtp -n 6 --no-pager -o cat").stdout); print("  (sign-in methods used: %s)" % ", ".join(sorted(r.srv.used))); ok("relayed mail is DKIM signed", m and "d=relay1.test" in m[2])
+        send("amy@relay1.test", "stays-here"); ok("mail between local mailboxes stays on the server", wait(lambda: "stays-here" in sh("cat /home/trelay/mail/relay1.test/amy/Maildir/new/* /home/trelay/mail/relay1.test/amy/Maildir/cur/* 2>/dev/null").stdout) and not any("stays-here" in x[2] for x in r.got))
+        ad.do("admin.relay_save", **dict(good, relay_password="")); ok("empty password keeps the saved one", "Relay key#1" in open("/etc/postfix/freepanel/relay").read()); e = ad("admin.relay_save", **dict(good, relay_user="other", relay_password="")); ok("a new username needs its password", "error" in e, e)
+        sh("rm -f %s; update-ca-certificates --fresh; postfix reload" % CA); time.sleep(1); send("someone@outside.example.net", "must-not-leave"); q = wait(lambda: [json.loads(l) for l in sh("postqueue -j").stdout.splitlines() if "outside.example.net" in l and "ertificate" in l]); ok("nothing is sent if the relay's certificate stops being valid", q and not any("must-not-leave" in x[2] for x in r.got), sh("postqueue -p; journalctl -t postfix/smtp -n 6 --no-pager -o cat").stdout)
+        [sh("postsuper -d " + x["queue_id"]) for x in q or []]
+    finally:
+        ad("admin.relay_save", relay_host=""); sh("rm -f %s; update-ca-certificates --fresh; postconf -X smtp_host_lookup; postfix reload; sed -i /relay.panel.test/d /etc/hosts /var/spool/postfix/etc/hosts; rm -rf %s" % (CA, d)); r.srv.shutdown()
+    ok("relay off again", conf("relayhost") == "" and conf("smtp_tls_security_level") == "may" and conf("smtp_sasl_auth_enable") == "no" and not os.path.exists("/etc/postfix/freepanel/relay") and not ad.do("admin.settings")["relay_password_set"])
+    u = [j for j in ("gc", "cleandb") if os.path.exists("/usr/lib/systemd/system/roundcube-%s.service" % j)]; ok("webmail cleanup jobs run", all(sh("systemctl start roundcube-%s.service" % j).returncode == 0 for j in u), sh("journalctl -u 'roundcube-*' -n 8 --no-pager -o cat").stdout)
+
+
 def t_data(ad):
     p = account(ad, "tdata", "data.test"); d = p.main; r = p.do("db.wizard", name="app", user="app", password="Db'Pass\"w0rd-1\\")
     ok("database wizard", r["database"] == "tdata_app"); my = lambda q, u="tdata_app", w="Db'Pass\"w0rd-1\\", db="tdata_app": subprocess.run(["mariadb", "-N", "-h", "127.0.0.1", "-u", u, db, "-e", q], env={**os.environ, "MYSQL_PWD": w}, capture_output=True, text=True); x = my("create table t(a text); insert into t values('keep me é'); select * from t"); ok("database usable", "keep me é" in x.stdout, x.stderr)
@@ -253,7 +311,7 @@ def t_data(ad):
         return r.status, b
     st, b = get(s); ok("phpMyAdmin one-click", st == 200 and "tdata" in b and "pma_password" not in b, (st, re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", b))[-600:])); ok("phpMyAdmin link works once", get(s)[0] == 403)
     dig = lambda n, t: sh("dig +short @%s %s %s" % (IP, n, t)).stdout.strip(); ok("DNS A", dig("data.test", "A") == IP, dig("data.test", "A")); ok("DNS MX", dig("data.test", "MX") == "10 mail.data.test."); ok("DNS DKIM", "v=DKIM1" in dig("freepanel._domainkey.data.test", "TXT")); ok("DNS NS", (ad.do("admin.settings")["ns1"] + ".") in dig("data.test", "NS").split())
-    p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", dig("shop.data.test", "CNAME") == "shops.example.com."); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"', dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
+    p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", dig("shop.data.test", "CNAME") == "shops.example.com."); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", any(dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"' or time.sleep(.3) for _ in range(10)), dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
     ok("conflicting record rejected", "error" in p("dns.save", domain_id=d, name="www", type="A", value="1.2.3.4")); ok("zone unchanged after rejection", dig("www.data.test", "CNAME") == "data.test."); ok("injection rejected", "error" in p("dns.save", domain_id=d, name="x", type="TXT", value="a\n$INCLUDE /etc/shadow")); ok("no zone transfer", "Transfer failed" in sh("dig @%s data.test AXFR" % IP).stdout); ok("no open recursion", "REFUSED" in outside("dig @%s example.com A" % IP), outside("dig @%s example.com A" % IP))
     p.do("dns.dnssec", domain_id=d, on=True)
     for _ in range(20):
@@ -261,7 +319,7 @@ def t_data(ad):
         if ds and "RRSIG" in sh("dig +dnssec @%s data.test SOA" % IP).stdout: break
         time.sleep(.5)
     ok("DNSSEC signing", " DS " in ds and "RRSIG" in sh("dig +dnssec @%s data.test SOA" % IP).stdout, ds)
-    p.do("mail.create", domain_id=d, local="kept", password="Mail-Passw0rd-1"); put(p, "public_html/keep.txt", "version 1"); r = p.job("backup.create"); ok("backup", r["status"] == "done", r["log"]); B = p.do("backup.list")[0]; put(p, "public_html/keep.txt", "version 2"); my("delete from t", w="Second-Passw0rd-2")
+    p.do("mail.create", domain_id=d, local="kept", password="Mail-Passw0rd-1"); put(p, "public_html/keep.txt", "version 1"); [p.do("backup.delete", id=b["id"]) for b in p.do("backup.list")]; r = p.job("backup.create"); ok("backup", r["status"] == "done", r["log"]); B = p.do("backup.list")[0]; put(p, "public_html/keep.txt", "version 2"); my("delete from t", w="Second-Passw0rd-2")
     r = p.job("backup.restore", id=B["id"], what=["files", "databases"]); ok("restore files", site("data.test", "/keep.txt")[1] == "version 1", r["log"]); ok("restore database", "keep me é" in my("select * from t", w="Second-Passw0rd-2").stdout, r["log"]); rr, body = p.raw("GET", "/api/backup.download?id=%d" % B["id"]); ok("download backup", rr.status == 200 and len(body) == B["size"])
     ad.do("accounts.delete", id=p.id, confirm="tdata"); time.sleep(2); ok("account fully removed", not os.path.exists("/home/tdata") and sh("id tdata").returncode and "tdata" not in sh("mariadb -N -e 'show databases; select user from mysql.user'").stdout and not dig("data.test", "A"))
     b = [x for x in ad.do("admin.backups")["backups"] if x["username"] == "tdata"][0]; r = ad.job("admin.backup_restore", id=b["id"]); ok("recreate deleted account from backup", r["status"] == "done", r["log"]); ok("  site back", site("data.test", "/keep.txt")[1] == "version 1"); ok("  database and password back", "keep me é" in my("select * from t", w="Second-Passw0rd-2").stdout); ok("  DNS back", dig("data.test", "A") == IP); ok("  same panel password", "result" in Panel()("login", username="tdata", password=UPW))

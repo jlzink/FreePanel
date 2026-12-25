@@ -51,6 +51,22 @@ def sieve_for(m, addr):
     return "\n".join(L) + "\n"
 
 
+def sync_relay():
+    """Hand outgoing mail to a relay service when one is set, otherwise deliver it directly. Returns True on a change."""
+    host, port, user = setting("relay_host"), setting("relay_port") or "587", setting("relay_user")
+    login, hop = PF + "/relay", "[%s]:%s" % (host, port) if host else ""
+    ch = False
+    if host and user: ch = write_if_changed(login, "%s %s:%s\n" % (hop, user, setting("relay_password")), 0o600)
+    elif os.path.exists(login): os.unlink(login); ch = True
+    # "secure" refuses to sign in or send unless the relay proves its name with a trusted certificate
+    want = {"relayhost": hop, "smtp_tls_security_level": "secure" if host else "may", "smtp_tls_CAfile": "/etc/ssl/certs/ca-certificates.crt",   # read before Postfix enters its chroot
+            "smtp_tls_wrappermode": "yes" if host and port == "465" else "no",
+            "smtp_sasl_auth_enable": "yes" if host and user else "no", "smtp_sasl_password_maps": "texthash:" + login if host and user else "", "smtp_sasl_tls_security_options": "noanonymous"}
+    for k, v in want.items():
+        if run(["postconf", "-h", k]).stdout.strip() != v: run(["postconf", "-e", "%s = %s" % (k, v)]); ch = True
+    return ch
+
+
 @sync("mail")
 def sync_mail():
     doms, boxes, aliases, sieves, users = [], [], {}, {}, []
@@ -95,6 +111,7 @@ def sync_mail():
     proto = "all" if setting("ip6") else "ipv4"
     for s in ("smtp/unix/inet_protocols", "relay/unix/inet_protocols"):
         if run(["postconf", "-P", s], check=False).stdout.strip() != s + " = " + proto: run(["postconf", "-P", s + "=" + proto]); ch = True
+    ch |= sync_relay()
     if ch:
         run(["postfix", "reload"], check=False)
 

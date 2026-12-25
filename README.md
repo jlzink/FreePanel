@@ -44,6 +44,7 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Accounts, packages, limits, suspension, resellers, signing in as an account
 - Services, updates, PHP versions, firewall, blocked addresses, mail queue, processes, logs
 - Scheduled and off-site backups, branding, server settings
+- Optional mail relay (smart host) for servers whose provider blocks port 25
 
 **Applications installer**
 

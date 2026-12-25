@@ -234,6 +234,7 @@ def reload_cert_users():
 @api("admin.settings", role="admin")
 def get_settings(ctx):
     r = {k: setting(k) for k in SETTINGS}
+    r.update({k: setting(k) for k in ("relay_host", "relay_port", "relay_user")}); r["relay_password_set"] = bool(setting("relay_password"))
     r["rclone_conf_set"] = os.path.exists(ETC + "/rclone.conf"); r["cert"] = web_sites.cert_info(SSL_DIR + "/server.crt"); r["quota"] = setting("fs_quota") == "1"
     return r
 
@@ -270,6 +271,40 @@ def save_settings(ctx, rclone_conf=None, **v):
             on = new["remote_mysql"] == "1"; write_if_changed("/etc/mysql/mariadb.conf.d/99-freepanel.cnf", "[mysqld]\nbind-address = %s\n" % ("0.0.0.0" if on else "127.0.0.1")); run(["systemctl", "restart", "mariadb"])
             run(["ufw"] + ([] if on else ["delete"]) + ["allow", "3306/tcp"], check=False)
         ctx.after(rem)
+
+
+def relay_check(host, port, user, password):
+    """Sign in to the relay the way Postfix will, so mistakes show up now and not as undelivered mail."""
+    import smtplib, ssl
+    src = None if setting("ip6") else ("0.0.0.0", 0)   # mail leaves over IPv4 unless an IPv6 address is set
+    tls = ssl.create_default_context(); s = None
+    try:
+        s = smtplib.SMTP_SSL(host, port, timeout=10, source_address=src, context=tls) if port == 465 else smtplib.SMTP(host, port, timeout=10, source_address=src)
+        if port != 465: s.starttls(context=tls)
+        if user: s.login(user, password)
+    except smtplib.SMTPAuthenticationError: raise PanelError("The relay did not accept that username and password")
+    except ssl.SSLCertVerificationError: raise PanelError("The relay's certificate is not valid for " + host)
+    except smtplib.SMTPNotSupportedError: raise PanelError("The relay does not offer an encrypted sign-in on port %d" % port)
+    except (OSError, smtplib.SMTPException, UnicodeError) as e: raise PanelError("Could not connect to %s on port %d: %s" % (host, port, str(e)[:200] or type(e).__name__))
+    finally:
+        if s: s.close()
+
+
+@api("admin.relay_save", role="admin", audit=True)
+def relay_save(ctx, relay_host="", relay_port=587, relay_user="", relay_password=""):
+    """Send outgoing mail through a relay service. An empty server name goes back to direct delivery."""
+    v = dict.fromkeys(("relay_host", "relay_port", "relay_user", "relay_password"), "")
+    if str(relay_host).strip():
+        host, port, user = v_domain(relay_host, "Relay server"), v_int(relay_port, "Port", 1, 65535), v_str(relay_user, "Username", 255, 0)
+        need(":" not in user, "The username can't contain a colon")
+        pw = v_str(relay_password, "Password", 1000, 0) or (setting("relay_password") if (host, user) == (setting("relay_host"), setting("relay_user")) else "")
+        need(bool(user) == bool(pw), "Enter the relay's username and password")
+        relay_check(host, port, user, pw)   # before the change starts, so a slow relay can't hold up the panel
+        v = {"relay_host": host, "relay_port": port, "relay_user": user, "relay_password": pw}
+    def save(ctx):
+        for k, x in v.items(): set_setting(k, x)
+        ctx.touch("mail")
+    transact(ctx, save)
 
 
 def issue_server_cert(log):
