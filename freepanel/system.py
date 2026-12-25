@@ -449,3 +449,4 @@ def rebuild(ctx): ctx.touch(*SYNC_ORDER)
 def cert_renewed(ctx):
     if server_cert(setting("hostname")): reload_cert_users()
     else: web_sites.reload_apache()
+    transact(ctx, lambda c: c.touch("mail"))

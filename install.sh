@@ -121,7 +121,7 @@ install -d -m 755 /var/www/freepanel-acme /var/www/freepanel-default /etc/apache
 install -d -m 750 -g adm /var/log/freepanel-web; install -d -m 700 -o www-data -g www-data /var/lib/freepanel-sso
 install -d -m 750 -g postfix /etc/postfix/freepanel; install -d -m 755 -o bind -g bind /var/lib/bind/freepanel /var/lib/bind/freepanel/keys; install -d -m 750 -o _rspamd -g _rspamd /var/lib/rspamd/dkim
 touch /etc/postfix/freepanel/{domains,mailboxes,aliases} /etc/dovecot/freepanel.passwd /etc/bind/freepanel.conf
-chgrp postfix /etc/postfix/freepanel/*; chgrp dovecot /etc/dovecot/freepanel.passwd; chmod 640 /etc/postfix/freepanel/* /etc/dovecot/freepanel.passwd
+chgrp postfix /etc/postfix/freepanel/{domains,mailboxes,aliases}; chgrp dovecot /etc/dovecot/freepanel.passwd; chmod 640 /etc/postfix/freepanel/{domains,mailboxes,aliases} /etc/dovecot/freepanel.passwd
 page() { printf '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>%s</title><body style="font:18px/1.5 system-ui;max-width:32em;margin:20vh auto;padding:0 1em;color:#22303c"><h1>%s</h1><p>%s</p>\n' "$1" "$1" "$2"; }
 page "Nothing here yet" "This server is running, but no website is set up at this address." >/var/www/freepanel-default/index.html
 page "Account suspended" "This website is temporarily unavailable. If it is yours, please contact your hosting provider." >/var/www/freepanel-default/suspended.html

@@ -340,6 +340,8 @@ def accounts_delete(ctx, id, confirm):
     u = managed(ctx, id); n = u["username"]
     need(confirm == n, "Type the username to confirm")
     need(not q1("SELECT 1 FROM users WHERE owner_id=?", u["id"]), "Move or delete this reseller's accounts first")
+    try: my("SELECT 1;")
+    except PanelError: raise PanelError("The database server is not running, so this account can't be removed completely. Start it, then try again")
     dbs, dus, hs = q("SELECT * FROM databases WHERE user_id=?", u["id"]), q("SELECT * FROM dbusers WHERE user_id=?", u["id"]), hosts(u["id"])
     doms = [d["name"] for d in q("SELECT name FROM domains WHERE user_id=?", u["id"])]
     ex("UPDATE packages SET owner_id=NULL WHERE owner_id=?", u["id"]); ex("DELETE FROM users WHERE id=?", u["id"])
@@ -349,9 +351,11 @@ def accounts_delete(ctx, id, confirm):
         close_terms(u["id"])
         run(["crontab", "-u", n, "-r"], check=False)
         run(["pkill", "-KILL", "-u", str(u["uid"])], check=False); time.sleep(0.5)
-        for d in dbs: drop_db(d)
-        for x in dus: drop_dbuser(x, hs)
-        my("DROP USER IF EXISTS %s@'localhost';" % lit(n))
+        try:
+            for d in dbs: drop_db(d)
+            for x in dus: drop_dbuser(x, hs)
+            my("DROP USER IF EXISTS %s@'localhost';" % lit(n))
+        except Exception: traceback.print_exc()     # whatever happens, the login below must go
         run(["userdel", "-r", n], check=False); run(["groupdel", n], check=False)
         for d in doms:
             for f in ["%s/%s/%s.%s" % (SSL_DIR, k, d, e) for k in ("self", "custom") for e in ("crt", "key")] + ["%s/%s.%s.key" % (mail.DKIM, d, mail.SELECTOR), "%s/%s.log" % (LOG_DIR, d), "%s/%s.error.log" % (LOG_DIR, d)]:

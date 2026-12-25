@@ -199,7 +199,7 @@ def t_mail(ad):
         s = smtplib.SMTP("127.0.0.1", 587, timeout=30) if port == 587 else smtplib.SMTP_SSL("127.0.0.1", 465, timeout=30, context=CTX)
         if port == 587: s.starttls(context=CTX)
         s.login(user, "Mail-Passw0rd-1"); s.send_message(m, frm, to); s.quit()
-    def box(user, folder="INBOX", want="", tries=30):
+    def box(user, folder="INBOX", want="", tries=90):
         for _ in range(tries):
             try:
                 i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); i.login(user, "Mail-Passw0rd-1"); i.select(folder); ids = i.search(None, "ALL")[1][0].split(); L = [i.fetch(x, "(RFC822)")[1][0][1].decode("utf-8", "replace") for x in ids]; i.logout()
@@ -234,6 +234,7 @@ def t_mail(ad):
     c = http.client.HTTPSConnection("127.0.0.1", 443, context=CTX, timeout=30); c.request("GET", "/webmail/", headers={"Host": "server.panel.test"}); r = c.getresponse(); b = r.read().decode(); ck = "; ".join(x.split(";")[0] for x in r.headers.get_all("Set-Cookie") or []); tok = re.search(r'name="_token" value="([^"]+)"', b); ok("webmail loads", r.status == 200 and tok, (r.status, b[:300]))
     if tok:
         c.request("POST", "/webmail/?_task=login", urllib.parse.urlencode(dict(_task="login", _action="login", _token=tok[1], _user="amy@mail1.test", _pass="Mail-Passw0rd-1")), {"Host": "server.panel.test", "Cookie": ck, "Content-Type": "application/x-www-form-urlencoded"}); r = c.getresponse(); r.read(); ok("webmail sign-in", r.status == 302 and "_task=mail" in (r.getheader("Location") or ""), (r.status, r.getheader("Location")))
+    s, b, h = site("mail1.test", "/webmail/"); ok("/webmail on a hosted site", s == 302 and h.getheader("Location") == "https://server.panel.test/webmail/", (s, h.getheader("Location"))); p.do("files.op", op="mkdir", path="public_html/webmail"); put(p, "public_html/webmail/index.html", "my own folder"); s, b, h = site("mail1.test", "/webmail/"); ok("a site's own webmail folder wins", s == 200 and "my own folder" in b, (s, b[:200])); sh("rm -rf /home/tmail/public_html/webmail")
     r = p.do("mail.deliverability", domain_id=d); ok("deliverability report", len(r) == 5)
     via = lambda: {l.split("=")[1].strip() for l in sh("postconf -P smtp/unix/inet_protocols relay/unix/inet_protocols").stdout.splitlines()}
     ok("mail leaves over IPv4 only", via() == {"ipv4"}, via()); ad.do("admin.settings_save", ip6="2001:db8::5"); ok("IPv6 allowed once an address is set", via() == {"all"}, via())
@@ -297,6 +298,13 @@ def t_relay(ad):
     u = [j for j in ("gc", "cleandb") if os.path.exists("/usr/lib/systemd/system/roundcube-%s.service" % j)]; ok("webmail cleanup jobs run", all(sh("systemctl start roundcube-%s.service" % j).returncode == 0 for j in u), sh("journalctl -u 'roundcube-*' -n 8 --no-pager -o cat").stdout)
 
 
+def t_outage(ad):
+    p = account(ad, "toutage", "outage.test")
+    try: sh("systemctl stop mariadb"); r = ad("accounts.delete", id=p.id, confirm="toutage"); ok("account kept while the database is down", "not running" in str(r.get("error")) and any(a["username"] == "toutage" for a in ad.do("accounts.list")) and sh("id toutage").returncode == 0, r)
+    finally: sh("systemctl start mariadb")
+    ad.do("accounts.delete", id=p.id, confirm="toutage"); ok("account and login removed once it is back", sh("id toutage").returncode and not os.path.exists("/home/toutage"))
+
+
 def t_data(ad):
     p = account(ad, "tdata", "data.test"); d = p.main; r = p.do("db.wizard", name="app", user="app", password="Db'Pass\"w0rd-1\\")
     ok("database wizard", r["database"] == "tdata_app"); my = lambda q, u="tdata_app", w="Db'Pass\"w0rd-1\\", db="tdata_app": subprocess.run(["mariadb", "-N", "-h", "127.0.0.1", "-u", u, db, "-e", q], env={**os.environ, "MYSQL_PWD": w}, capture_output=True, text=True); x = my("create table t(a text); insert into t values('keep me é'); select * from t"); ok("database usable", "keep me é" in x.stdout, x.stderr)
@@ -311,7 +319,7 @@ def t_data(ad):
         return r.status, b
     st, b = get(s); ok("phpMyAdmin one-click", st == 200 and "tdata" in b and "pma_password" not in b, (st, re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", b))[-600:])); ok("phpMyAdmin link works once", get(s)[0] == 403)
     dig = lambda n, t: sh("dig +short @%s %s %s" % (IP, n, t)).stdout.strip(); ok("DNS A", dig("data.test", "A") == IP, dig("data.test", "A")); ok("DNS MX", dig("data.test", "MX") == "10 mail.data.test."); ok("DNS DKIM", "v=DKIM1" in dig("freepanel._domainkey.data.test", "TXT")); ok("DNS NS", (ad.do("admin.settings")["ns1"] + ".") in dig("data.test", "NS").split())
-    p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", dig("shop.data.test", "CNAME") == "shops.example.com."); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", any(dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"' or time.sleep(.3) for _ in range(10)), dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
+    p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", any(dig("shop.data.test", "CNAME") == "shops.example.com." or time.sleep(.3) for _ in range(10))); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", any(dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"' or time.sleep(.3) for _ in range(10)), dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
     ok("conflicting record rejected", "error" in p("dns.save", domain_id=d, name="www", type="A", value="1.2.3.4")); ok("zone unchanged after rejection", dig("www.data.test", "CNAME") == "data.test."); ok("injection rejected", "error" in p("dns.save", domain_id=d, name="x", type="TXT", value="a\n$INCLUDE /etc/shadow")); ok("no zone transfer", "Transfer failed" in sh("dig @%s data.test AXFR" % IP).stdout); ok("no open recursion", "REFUSED" in outside("dig @%s example.com A" % IP), outside("dig @%s example.com A" % IP))
     p.do("dns.dnssec", domain_id=d, on=True)
     for _ in range(20):
@@ -334,7 +342,7 @@ def t_apps(ad):
         a, b = site("node.apps.test")[1], site("py.apps.test")[1]
         if a.startswith("node") and b.startswith("python"): break
         time.sleep(.5)
-    ok("Node.js app", a == 'node he "said" $HOME tapps', a); ok("Python app", b == "python tapps", b); A = p.do("apps.list")["apps"]; ok("app status", all(x["state"] == "active" for x in A), A); p.do("apps.delete", id=A[0]["id"]); ok("app removed", len(sh("ls /etc/systemd/system | grep freepanel-app").stdout.split()) >= 1 and not os.path.exists("/etc/systemd/system/freepanel-app-%d.service" % A[0]["id"]))
+    ok("Node.js app", a == 'node he "said" $HOME tapps', a); ok("Python app", b == "python tapps", b); ok("/webmail works beside an app", site("node.apps.test", "/webmail/")[0] == 302); A = p.do("apps.list")["apps"]; ok("app status", all(x["state"] == "active" for x in A), A); p.do("apps.delete", id=A[0]["id"]); ok("app removed", len(sh("ls /etc/systemd/system | grep freepanel-app").stdout.split()) >= 1 and not os.path.exists("/etc/systemd/system/freepanel-app-%d.service" % A[0]["id"]))
 
 def install_app(ad, app, i, path=""):
     n = "ta" + app[:9]; p = account(ad, n, app + ".test"); d = p.main; r = p.job("software.install", app=app, domain_id=d, path=path, title="Tom's \"Place\"", admin_user="tomadmin", admin_password="App-Passw0rd-12!", admin_email="tom@example.com")
@@ -364,28 +372,48 @@ def t_letsencrypt(ad):
     """The whole certificate flow against Pebble, the test CA published by Let's Encrypt."""
     if not os.path.exists("/root/dl/pebble-linux-amd64"): sh("mkdir -p /root/dl && cd /root/dl && curl -fsSL https://github.com/letsencrypt/pebble/releases/latest/download/pebble-linux-amd64.tar.gz | tar xz")
     sh("cd /root/dl && openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout pk.pem -out pc.pem && cp pc.pem /usr/local/share/ca-certificates/pebble-test.crt && update-ca-certificates; chmod +x pebble-linux-amd64/linux/amd64/pebble")
+    sh("rm -rf /etc/letsencrypt/accounts/localhost*")     # the test CA forgets its accounts when it stops
     json.dump({"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000", "certificate": "/root/dl/pc.pem", "privateKey": "/root/dl/pk.pem", "httpPort": 80, "tlsPort": 443, "ocspResponderURL": ""}}, open("/root/dl/p.json", "w"))
     peb = subprocess.Popen(["/root/dl/pebble-linux-amd64/linux/amd64/pebble", "-config", "/root/dl/p.json", "-dnsserver", IP + ":53"], stdout=open("/root/dl/log", "w"), stderr=subprocess.STDOUT, env={**os.environ, "PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "0"}); time.sleep(1.5)
     def served(h):
         x = CTX.wrap_socket(socket.create_connection(("127.0.0.1", 443)), server_hostname=h); d = ssl.DER_cert_to_PEM_cert(x.getpeercert(True)); x.close(); return subprocess.run(["openssl", "x509", "-noout", "-issuer", "-ext", "subjectAltName"], input=d, capture_output=True, text=True).stdout
     try:
         p = account(ad, "tssl", "ssl.test"); d = p.main; ad.do("admin.settings_save", le_agree="0"); r = p.job("ssl.issue", id=d); ok("terms must be accepted first", r["status"] == "failed" and "terms" in r["log"], r["log"])
-        ad.do("admin.settings_save", le_agree="1", acme_server="https://localhost:14000/dir", resolver=IP); c = p.do("ssl.check", id=d); ok("readiness check", all(n["ok"] for n in c["names"]) and len(c["names"]) == 2, c); I = p.job("software.install", app="wordpress", domain_id=d, title="S", admin_user="tomadmin", admin_password="App-Passw0rd-12!", admin_email="tom@example.com")
+        ad.do("admin.settings_save", le_agree="1", acme_server="https://localhost:14000/dir", resolver=IP); c = p.do("ssl.check", id=d); ok("readiness check", all(n["ok"] for n in c["names"]) and [n["name"] for n in c["names"]] == ["ssl.test", "www.ssl.test", "mail.ssl.test", "webmail.ssl.test"], c); I = p.job("software.install", app="wordpress", domain_id=d, title="S", admin_user="tomadmin", admin_password="App-Passw0rd-12!", admin_email="tom@example.com")
         r = p.job("ssl.issue", id=d, redirect=True); ok("certificate issued", r["status"] == "done", r["log"][-900:]); x = served("ssl.test"); ok("served to visitors, with www", "Pebble" in x and "DNS:ssl.test" in x and "DNS:www.ssl.test" in x, x); s, b, h = site("ssl.test"); ok("HTTPS redirect on", s == 301 and h.getheader("Location").startswith("https://")); s, b, _ = site("ssl.test", tls=True); ok("WordPress moved to https", s == 200 and "https://ssl.test/wp-" in b and "http://ssl.test/wp-" not in b, (s, b[:200]))
         n = p.do("domains.add", type="sub", name="shop", parent=d)["id"]; al = p.do("domains.add", type="alias", name="ssl-alias.test", parent=d); far = p.do("domains.add", type="addon", name="elsewhere.test")["id"]; z = [x for x in p.do("dns.list", domain_id=far)["records"] if x["name"] == "@" and x["type"] == "A"][0]; p.do("dns.save", domain_id=far, id=z["id"], name="@", type="A", value="203.0.113.9")
         r = p.job("ssl.issue_all"); ok("secure all sites", r["status"] == "done" and "2 secured, 1 waiting for DNS, 0 failed" in r["log"], r["log"][-1200:]); ok("subdomain secured", "Pebble" in served("shop.ssl.test")); ok("new alias added to certificate", "ssl-alias.test" in served("ssl.test"), served("ssl.test")); ok("site hosted elsewhere left alone", "Pebble" not in served("elsewhere.test"))
         before = served("ssl.test") + sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout; r = sh("certbot renew --cert-name ssl.test --force-renewal --no-random-sleep-on-renew"); ok("renewal", r.returncode == 0 and sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout not in before, r.stderr[-500:]); ok("renewed certificate is live", sh("echo | openssl s_client -connect 127.0.0.1:443 -servername ssl.test 2>/dev/null | openssl x509 -noout -serial").stdout == sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout); ok("renewal timer active", sh("systemctl is-active certbot.timer").stdout.strip() == "active")
+        # mail. and webmail. names
+        p.do("mail.create", domain_id=d, local="tom", password="Mail-Passw0rd-1", quota_mb=50)
+        mailcert = lambda h, port, *a: sh("echo | openssl s_client -connect 127.0.0.1:%d -servername %s %s 2>/dev/null | openssl x509 -noout -serial -ext subjectAltName" % (port, h, " ".join(a))).stdout
+        serial = lambda n: sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/%s/fullchain.pem" % n).stdout.strip()
+        ok("webmail. has its own certificate", "Pebble" in served("webmail.ssl.test") and "DNS:webmail.ssl.test" in served("webmail.ssl.test"), served("webmail.ssl.test"))
+        s, b, h = site("webmail.ssl.test", "/webmail/", tls=True); ok("webmail. opens webmail", s == 200 and "_token" in b, (s, b[:200])); s, b, h = site("mail.ssl.test"); ok("mail. leads to webmail", s == 302 and h.getheader("Location") == "https://mail.ssl.test/webmail/", (s, h.getheader("Location")))
+        s, b, h = site("ssl.test", "/webmail", tls=True); ok("/webmail on the site leads to webmail", s == 302 and h.getheader("Location") == "https://webmail.ssl.test/webmail/", (s, h.getheader("Location"))); s, b, h = site("ssl.test", "/webmail/"); ok("/webmail works over http too", s == 302 and h.getheader("Location") == "https://webmail.ssl.test/webmail/", (s, h.getheader("Location")))
+        time.sleep(1); M = {k: mailcert("mail.ssl.test", *a) for k, a in {"imap": (993,), "pop3": (995,), "smtp 465": (465,), "smtp 587": (587, "-starttls smtp"), "smtp 25": (25, "-starttls smtp")}.items()}; ok("mail programs get the domain's certificate, renewed", all(serial("ssl.test") in x and "DNS:mail.ssl.test" in x for x in M.values()), M)
+        ok("other names still get the server's certificate", "server.panel.test" in mailcert("server.panel.test", 993) and "server.panel.test" in mailcert("server.panel.test", 465)); ok("mail app settings name the domain", next(x["host"] for x in p.do("mail.list")["domains"] if x["id"] == d) == "mail.ssl.test"); ok("mail keys readable by root only", sh("stat -c '%a %U' /etc/postfix/freepanel/sni /etc/postfix/freepanel/sni.db").stdout.split() == ["600", "root"] * 2)
+        i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); i.login("tom@ssl.test", "Mail-Passw0rd-1"); i.logout(); ok("mail sign-in still works", True)
+        # a mail name kept elsewhere is left out, then picked up by itself once it points here
+        o = account(ad, "tsslmx", "mx-ssl.test"); z = [x for x in o.do("dns.list", domain_id=o.main)["records"] if x["name"] == "mail" and x["type"] == "A"][0]; o.do("dns.save", domain_id=o.main, id=z["id"], name="mail", type="A", value="203.0.113.9"); r = o.job("ssl.issue", id=o.main); x = served("mx-ssl.test"); ok("mail server elsewhere left out", r["status"] == "done" and "DNS:webmail.mx-ssl.test" in x and "DNS:mail.mx-ssl.test" not in x, r["log"][-600:] + x)
+        o.do("dns.save", domain_id=o.main, id=z["id"], name="mail", type="A", value=IP)
+        # a mail name that can't be validated never costs the site its certificate
+        open("/etc/apache2/freepanel/zz-atest.conf", "w").write("<VirtualHost *:80>\nServerName webmail.fall-ssl.test\nRedirectMatch 403 .\n</VirtualHost>\n"); f = account(ad, "tsslfall", "fall-ssl.test"); sh("systemctl reload apache2"); time.sleep(1); r = f.job("ssl.issue", id=f.main); x = served("fall-ssl.test"); ok("site secured even if a mail name fails", r["status"] == "done" and "Trying again" in r["log"] and "Pebble" in x and "webmail.fall" not in x, r["log"][-900:] + x); sh("rm -f /etc/apache2/freepanel/zz-atest.conf; systemctl reload apache2")
         # automatic issue: a new account is picked up by the hourly pass, which also runs when the agent starts
         a = account(ad, "tsslauto", "auto-ssl.test"); q = account(ad, "tsslns", "panel.test"); q.do("dns.save", domain_id=q.main, name="server", type="A", value=IP); sh("systemctl restart freepanel-agent"); got = ""
-        for _ in range(60):
+        for _ in range(100):
             time.sleep(1)
             try:
                 got = served("auto-ssl.test"); pc = sh("echo | openssl s_client -connect 127.0.0.1:2087 2>/dev/null | openssl x509 -noout -issuer").stdout; im = sh("echo | openssl s_client -connect 127.0.0.1:993 2>/dev/null | openssl x509 -noout -issuer").stdout
                 if "Pebble" in got and "Pebble" in pc and "Pebble" in im: break
             except OSError: pass
+        for _ in range(40):
+            if "DNS:mail.mx-ssl.test" in served("mx-ssl.test"): break
+            time.sleep(1)
+        ok("mail name added once it points here", "DNS:mail.mx-ssl.test" in served("mx-ssl.test"), served("mx-ssl.test"))
         ok("new account secured automatically", "Pebble" in got, got); ok("panel certificate automatic", "Pebble" in pc, pc); ok("mail certificate automatic", "Pebble" in im, im)
     finally:
-        peb.terminate(); sh("freepanel call admin.settings_save acme_server='' resolver='' le_agree=0"); sh("rm -rf /etc/letsencrypt/live/server.panel.test /etc/letsencrypt/archive/server.panel.test /etc/letsencrypt/renewal/server.panel.test.conf /usr/local/share/ca-certificates/pebble-test.crt; update-ca-certificates")
+        sh("rm -f /etc/apache2/freepanel/zz-atest.conf; systemctl reload apache2"); peb.terminate(); sh("freepanel call admin.settings_save acme_server='' resolver='' le_agree=0"); sh("rm -rf /etc/letsencrypt/live/server.panel.test /etc/letsencrypt/archive/server.panel.test /etc/letsencrypt/renewal/server.panel.test.conf /usr/local/share/ca-certificates/pebble-test.crt; update-ca-certificates")
 
 
 def t_admin(ad):

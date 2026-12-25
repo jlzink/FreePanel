@@ -22,7 +22,7 @@ Run a newer copy of the script on the same server to upgrade. `--help` lists eve
 | --- | --- |
 | `https://your-server:2087` | Server Manager, for administrators and resellers (like WHM) |
 | `https://your-server:2083` | Hosting accounts (like cPanel) |
-| `https://your-server/webmail` | Webmail |
+| `https://your-domain/webmail` | Webmail, on every hosted domain |
 
 The panel uses its own certificate until the hostname points at the server, so expect a browser warning on first sign-in.
 
@@ -55,6 +55,7 @@ WordPress, Joomla, Drupal, Backdrop, Grav, phpBB, Flarum, MyBB, MediaWiki, DokuW
 - *Secure all sites* gets a certificate for every site that points at the server
 - A check shows which names are ready before you ask for a certificate
 - New sites are secured within an hour of their DNS pointing at the server, as are the panel, mail and FTP
+- A domain's certificate also covers its `mail.` and `webmail.` names, so mail apps and webmail show no warnings
 - Certificates renew themselves
 
 An administrator must accept the Let's Encrypt subscriber agreement first, during installation or in Server Manager.
