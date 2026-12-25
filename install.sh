@@ -21,6 +21,21 @@ while [ $# -gt 0 ]; do case $1 in
   --admin) ADMIN=${2:?}; shift;; --agree-le-tos) LE=1;; --no-firewall) FW=0;; --force) FORCE=1;; --yes|-y) YES=1;;
   -h|--help) sed -n '2,14p' "$0" | sed 's/^# \?//'; exit 0;; *) die "Unknown option $1 (see --help)";; esac; shift; done
 
+# ---- banner: the first thing shown
+echo "$G"
+cat <<'X'
+===================================================================
+|                                                                 |
+|  FFFFF  RRRR   EEEEE  EEEEE  PPPP    AAA   N   N  EEEEE  L      |
+|  F      R   R  E      E      P   P  A   A  NN  N  E      L      |
+|  FFFF   RRRR   EEEE   EEEE   PPPP   AAAAA  N N N  EEEE   L      |
+|  F      R  R   E      E      P      A   A  N  NN  E      L      |
+|  F      R   R  EEEEE  EEEEE  P      A   A  N   N  EEEEE  LLLLL  |
+|                                                                 |
+===================================================================
+X
+echo "$N"
+
 [ "$(id -u)" = 0 ] || die "Run this as root, for example: sudo bash $0"
 [ -d /run/systemd/system ] || die "This server is not running systemd"
 . /etc/os-release
@@ -51,16 +66,20 @@ if [ $UPGRADE = 0 ]; then
   fi
   D=$(hostname -f 2>/dev/null || hostname); fqdn "$D" || D=
   if [ $YES = 0 ] && [ -t 0 ]; then
-    echo; echo "${B}FreePanel setup${N}"; echo "The hostname should be a name of its own, such as server.example.com, not a site you plan to host."
+    echo "${B}FreePanel setup${N}"; echo "The hostname should be a name of its own, such as server.example.com, not a site you plan to host."
     while ! fqdn "$HOSTNAME_ARG"; do read -rp "Server hostname${D:+ [$D]}: " HOSTNAME_ARG; HOSTNAME_ARG=${HOSTNAME_ARG:-$D}; HOSTNAME_ARG=${HOSTNAME_ARG,,}; done
     [ -n "$EMAIL" ] || read -rp "Your email (for certificate and system notices): " EMAIL
     read -rp "Public IP address [$IP]: " x; IP=${x:-$IP}
+    if [ -z "$NS1$NS2" ]; then
+      echo "To run DNS for your sites here, give a domain you own and it will use ns1 and ns2 under it. You can also do this later."
+      while read -rp "Domain for your nameservers, such as example.com (Enter to skip): " x; x=${x,,}; [ -n "$x" ]; do fqdn "$x" && { NS1=ns1.$x NS2=ns2.$x; break; }; done
+    fi
     [ $LE = 1 ] || { read -rp "Accept the Let's Encrypt subscriber agreement (letsencrypt.org/repository) for free certificates? [y/N] " x; [[ $x =~ ^[Yy] ]] && LE=1; }
   fi
   HOSTNAME_ARG=${HOSTNAME_ARG:-$D}; HOSTNAME_ARG=${HOSTNAME_ARG,,}
   fqdn "$HOSTNAME_ARG" || die "Give a full hostname with --hostname server.example.com"
   [[ $IP =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Could not work out the server's IPv4 address; use --ip"
-  NS1=${NS1:-ns1.${HOSTNAME_ARG#*.}}; NS2=${NS2:-ns2.${HOSTNAME_ARG#*.}}
+  NS1=${NS1:-$HOSTNAME_ARG}   # every zone needs one that exists; without nameservers of your own that is this server
 fi
 
 # ---- packages
@@ -326,6 +345,9 @@ if [ $FW = 1 ] && [ $UPGRADE = 0 ]; then
   ufw --force enable >>"$LOG" 2>&1 || echo "The firewall could not be enabled here; continuing without it."
 fi
 if [ $UPGRADE = 1 ]; then freepanel rebuild; echo; echo "${G}FreePanel has been updated.${N} https://$HOST:2087"; exit 0; fi
+if [ "$NS1" = "$HOSTNAME_ARG" ]; then NS_NOTE="To run DNS for your domains here, set nameservers under a domain you own in Server settings.
+  Or keep DNS where it is now and point your domains to $IP."
+else NS_NOTE="Create the nameserver${NS2:+s} $NS1${NS2:+ and $NS2} at your domain registrar, pointing to $IP."; fi
 PASS=${FREEPANEL_PASSWORD:-$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-20)}
 FREEPANEL_PASSWORD=$PASS freepanel admin "$ADMIN" ${EMAIL:+--email "$EMAIL"} >>"$LOG"
 touch /etc/freepanel/installed
@@ -339,7 +361,7 @@ ${G}${B}FreePanel is ready.${N}
 
   Hosting accounts sign in at port 2083.
   Your browser will warn about the certificate until you issue one under Server settings.
-  Register nameservers $NS1 and $NS2 at your domain registrar, pointing to $IP.
+  $NS_NOTE
   Lost the password later? Run: freepanel admin $ADMIN
 
 X
