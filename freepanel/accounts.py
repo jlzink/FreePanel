@@ -4,6 +4,7 @@ from .core import *
 
 IDLE, MAXAGE = 7200, 86400
 SHELLS = {0: "/usr/sbin/nologin", 1: "/bin/bash"}
+NO_SSH = "freepanel-nossh"     # sshd refuses this group (sshd_config.d/freepanel.conf): nologin alone still allows tunnels
 TICKETS = {}
 
 
@@ -213,6 +214,13 @@ def usable_package(ctx, id):
     return p
 
 
+@sync("ssh")
+def sync_ssh():
+    run(["groupadd", "-r", "-f", NO_SSH])
+    want = {u["username"] for u in q("SELECT username FROM users WHERE uid IS NOT NULL AND shell=0")} & {p.pw_name for p in pwd.getpwall()}
+    if set(grp.getgrnam(NO_SSH).gr_mem) != want: run(["gpasswd", "-M", ",".join(sorted(want)), NO_SSH])
+
+
 def create_system_user(ctx, name, shell):
     for f in (pwd.getpwnam, grp.getgrnam):
         try: f(name)
@@ -226,7 +234,7 @@ def create_system_user(ctx, name, shell):
         run(["userdel", "-r", name], check=False); run(["groupdel", name], check=False)
     ctx.on_fail(undo)
     run(["groupadd", "-g", str(uid), name])
-    run(["useradd", "-m", "-u", str(uid), "-g", str(uid), "-s", SHELLS[int(bool(shell))], "-c", "FreePanel account", name])
+    run(["useradd", "-m", "-u", str(uid), "-g", str(uid), "-s", SHELLS[int(bool(shell))], *([] if shell else ["-G", NO_SSH]), "-c", "FreePanel account", name])
     os.chmod("/home/" + name, 0o700)
     u = {"uid": uid, "username": name}
     run(["mkdir", "-p", "public_html", "mail", "tmp", "logs"], user=u); run(["chmod", "700", "mail", "tmp", "logs"], user=u)
@@ -284,9 +292,11 @@ def accounts_modify(ctx, id, email=None, password=None, package_id=None, shell=N
         allowed = limits_of(q1("SELECT * FROM users WHERE id=?", u["id"]))["shell"] > 0
         need(not shell or ctx.actor["role"] == "admin" or allowed, "This package does not include shell access")
         run(["usermod", "-s", SHELLS[int(bool(shell))], u["username"]]); ex("UPDATE users SET shell=? WHERE id=?", int(bool(shell)), u["id"])
+        ctx.touch("ssh")
         if not shell:
             from .files import close_terms
             close_terms(u["id"])
+            ctx.after(lambda: run(["pkill", "-KILL", "-u", str(u["uid"]), "-f", "^sshd(-session)?: "], check=False))   # open sessions and tunnels
     if role is not None and role != u["role"]:
         need(ctx.actor["role"] == "admin", "Only administrators can change roles", 403); v_choice(role, ("user", "reseller"), "Role")
         need(role == "reseller" or not q1("SELECT 1 FROM users WHERE owner_id=?", u["id"]), "Move this reseller's accounts first")

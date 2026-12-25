@@ -176,7 +176,7 @@ def set_setting(key, value):
 # ---------------------------------------------------------------- API registry and transactions
 API = {}
 SYNC = {}          # subsystem -> function that regenerates its configuration from the database
-SYNC_ORDER = ["php", "apps", "web", "dns", "mail", "ftp"]
+SYNC_ORDER = ["ssh", "php", "apps", "web", "dns", "mail", "ftp"]
 LOCK = threading.RLock()
 
 

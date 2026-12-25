@@ -128,6 +128,39 @@ def t_isolation(ad):
     ok("processes run separately", sh("runuser -u tiso1 -- cat /proc/$(pgrep -u freepanel -o)/environ").returncode != 0); ok("agent socket closed to users", sh("runuser -u tiso1 -- python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('/run/freepanel/agent.sock')\"").returncode != 0); ok("root CLI refused to users", sh("runuser -u tiso1 -- freepanel status").returncode != 0)
 
 
+def t_ssh(ad):
+    """An account without SSH access must not get a session, SFTP or a tunnel, by password or key."""
+    n, d = "tnossh", "/tmp/tnossh"; p = account(ad, n, "nossh.test", "Standard")
+    sh("rm -rf {0}; mkdir {0}; ssh-keygen -q -t ed25519 -N '' -f {0}/id; printf '#!/bin/sh\necho {1}\n' > {0}/ask; chmod 700 {0}/ask".format(d, UPW)); p.do("ssh.key_add", line=open(d + "/id.pub").read().strip())
+    base = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 -o NumberOfPasswordPrompts=1 "
+    how = {"key": "ssh -o BatchMode=yes -i %s/id " % d + base, "password": "SSH_ASKPASS=%s/ask SSH_ASKPASS_REQUIRE=force ssh -o PubkeyAuthentication=no " % d + base}
+
+    def tunnel(k, port):
+        """True if a tunnel to the private database port opens and the database answers through it."""
+        s = subprocess.Popen("exec env " + how[k] + "-N -o ExitOnForwardFailure=yes -L %d:127.0.0.1:3306 %s@127.0.0.1" % (port, n), shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(24):
+                if s.poll() is not None: return False, s
+                try:
+                    with socket.create_connection(("127.0.0.1", port), 2) as c: c.settimeout(3); return bool(c.recv(20)), s
+                except OSError: time.sleep(.25)
+            return False, s
+        except BaseException: s.kill(); raise
+    def tries(want, label, port):
+        for i, k in enumerate(how):
+            t, s = tunnel(k, port + i); s.kill(); s.wait(); ok("%s: tunnel by %s %s" % (label, k, "works" if want else "refused"), t == want)
+            r = sh("env " + how[k] + n + "@127.0.0.1 whoami", stdin=subprocess.DEVNULL); ok("%s: command by %s %s" % (label, k, "works" if want else "refused"), (r.stdout.strip() == n) == want, r.stdout + r.stderr)
+    member = lambda: n in sh("getent group freepanel-nossh").stdout.strip().split(":")[-1].split(",")
+    ok("deny rule active", "freepanel-nossh" in sh("sshd -T | grep -i denygroups").stdout); ok("new account listed", member()); tries(False, "off", 23306)
+    ad.do("accounts.modify", id=p.id, shell=True); ok("removed from list", not member()); tries(True, "on", 23316)
+    t, s = tunnel("key", 23326); ok("tunnel open before switching off", t); ad.do("accounts.modify", id=p.id, shell=False)
+    try: s.wait(8); cut = True
+    except subprocess.TimeoutExpired: cut = False; s.kill()
+    ok("switching off cuts open tunnels", cut); ok("listed again", member()); tries(False, "off again", 23336)
+    ok("site still works", site("nossh.test")[0] == 200); c = ftplib.FTP_TLS(context=CTX, timeout=20); c.connect("127.0.0.1", 21); c.login(n, UPW); c.prot_p(); ok("FTP still works", "public_html" in c.nlst()); c.close()
+    ad.do("accounts.delete", id=p.id, confirm=n); ok("deleted account leaves the list", not member())
+
+
 def t_files(ad):
     p = account(ad, "tfiles", "files.test"); f = lambda op, **a: p.do("files.op", op=op, **a)
     data = os.urandom(3_000_000); r, b = p.raw("POST", "/api/files.upload?" + urllib.parse.urlencode(dict(dir="public_html", name="big ünï.bin")), data); ok("upload", r.status == 200, b); r, b = p.raw("GET", "/api/files.download?" + urllib.parse.urlencode(dict(path="public_html/big ünï.bin"))); ok("download matches", b == data); ok("upload owned by account", sh("stat -c %U '/home/tfiles/public_html/big ünï.bin'").stdout.strip() == "tfiles")
@@ -216,7 +249,7 @@ def t_data(ad):
             else: break
         return r.status, b
     st, b = get(s); ok("phpMyAdmin one-click", st == 200 and "tdata" in b and "pma_password" not in b, (st, re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", b))[-600:])); ok("phpMyAdmin link works once", get(s)[0] == 403)
-    dig = lambda n, t: sh("dig +short @%s %s %s" % (IP, n, t)).stdout.strip(); ok("DNS A", dig("data.test", "A") == IP, dig("data.test", "A")); ok("DNS MX", dig("data.test", "MX") == "10 mail.data.test."); ok("DNS DKIM", "v=DKIM1" in dig("freepanel._domainkey.data.test", "TXT")); ok("DNS NS", "ns1.panel.test." in dig("data.test", "NS"))
+    dig = lambda n, t: sh("dig +short @%s %s %s" % (IP, n, t)).stdout.strip(); ok("DNS A", dig("data.test", "A") == IP, dig("data.test", "A")); ok("DNS MX", dig("data.test", "MX") == "10 mail.data.test."); ok("DNS DKIM", "v=DKIM1" in dig("freepanel._domainkey.data.test", "TXT")); ok("DNS NS", (ad.do("admin.settings")["ns1"] + ".") in dig("data.test", "NS").split())
     p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", dig("shop.data.test", "CNAME") == "shops.example.com."); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"', dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
     ok("conflicting record rejected", "error" in p("dns.save", domain_id=d, name="www", type="A", value="1.2.3.4")); ok("zone unchanged after rejection", dig("www.data.test", "CNAME") == "data.test."); ok("injection rejected", "error" in p("dns.save", domain_id=d, name="x", type="TXT", value="a\n$INCLUDE /etc/shadow")); ok("no zone transfer", "Transfer failed" in sh("dig @%s data.test AXFR" % IP).stdout); ok("no open recursion", "REFUSED" in outside("dig @%s example.com A" % IP), outside("dig @%s example.com A" % IP))
     p.do("dns.dnssec", domain_id=d, on=True)

@@ -28,6 +28,7 @@ def admin_status(ctx):
         d = dict(l.split("=", 1) for l in b.splitlines() if "=" in l)
         if n == "ssh" and d.get("ActiveState") == "inactive":   # Ubuntu can start SSH on the first connection
             d["ActiveState"] = run(["systemctl", "is-active", "ssh.socket"], check=False).stdout.strip() or "inactive"
+        if d.get("ActiveState") == "reloading": d["ActiveState"] = "active"   # still running
         if d.get("LoadState") == "loaded": out.append({"name": n, "label": label, "state": d.get("ActiveState"), "mem": int(d["MemoryCurrent"]) if d.get("MemoryCurrent", "").isdigit() and len(d["MemoryCurrent"]) < 16 else None})
     osr = dict(l.strip().split("=", 1) for l in open("/etc/os-release") if "=" in l)
     return {"cpu": cpu_percent(), "cores": os.cpu_count(), "load": os.getloadavg(), "mem_total": mem["MemTotal"], "mem_used": mem["MemTotal"] - mem["MemAvailable"], "swap_total": mem["SwapTotal"], "swap_used": mem["SwapTotal"] - mem["SwapFree"],
