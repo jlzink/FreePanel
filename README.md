@@ -1,0 +1,92 @@
+# FreePanel
+
+A web hosting control panel for Ubuntu 24.04 and 26.04, in the spirit of cPanel and WHM. One script turns a fresh server into a complete web, mail, DNS and database host.
+
+## Install
+
+You need a **fresh** Ubuntu 24.04 or 26.04 server with root access, at least 1 GB of memory (2 GB recommended) and 5 GB of free disk space. Download `dist/freepanel-install.sh` to the server, then run:
+
+```sh
+sudo bash freepanel-install.sh
+```
+
+It asks for a hostname, email address and IP, then prints the sign-in address and password. For an unattended install:
+
+```sh
+sudo bash freepanel-install.sh --yes --hostname server.example.com --email you@example.com --agree-le-tos
+```
+
+Run a newer copy of the script on the same server to upgrade. `--help` lists every option. The install log is `/var/log/freepanel-install.log`.
+
+| Address | For |
+| --- | --- |
+| `https://your-server:2087` | Server Manager, for administrators and resellers (like WHM) |
+| `https://your-server:2083` | Hosting accounts (like cPanel) |
+| `https://your-server/webmail` | Webmail |
+
+The panel uses its own certificate until the hostname points at the server, so expect a browser warning on first sign-in.
+
+## What it does
+
+**Hosting accounts**
+
+- Domains, subdomains, aliases, redirects, error pages, a PHP version and settings per site
+- File manager, FTP accounts, SSH keys, terminal, cron jobs, Git deployment, directory passwords
+- Mailboxes, forwarders, autoresponders, filters, distribution lists, spam filtering, delivery tracking, webmail
+- MariaDB and PostgreSQL databases, phpMyAdmin with single sign-on
+- DNS zone editor with DNSSEC
+- Backups and restores, visitor statistics, logs, IP blocking, hotlink protection, ModSecurity
+- Node.js and Python applications
+- Two-factor sign-in and API tokens
+
+**Server Manager**
+
+- Accounts, packages, limits, suspension, resellers, signing in as an account
+- Services, updates, PHP versions, firewall, blocked addresses, mail queue, processes, logs
+- Scheduled and off-site backups, branding, server settings
+
+**Applications installer**
+
+WordPress, Joomla, Drupal, Backdrop, Grav, phpBB, Flarum, MyBB, MediaWiki, DokuWiki, OpenCart, Moodle, Nextcloud, Piwigo, Matomo, osTicket and FreshRSS. Each is downloaded from its own project when you install it.
+
+**Let's Encrypt certificates**
+
+- *Secure all sites* gets a certificate for every site that points at the server
+- A check shows which names are ready before you ask for a certificate
+- New sites are secured within an hour of their DNS pointing at the server, as are the panel, mail and FTP
+- Certificates renew themselves
+
+An administrator must accept the Let's Encrypt subscriber agreement first, during installation or in Server Manager.
+
+## How it works
+
+- `freepanel-agent` runs as root, listens only on a local Unix socket, and makes every permission decision.
+- `freepanel-web` runs without privileges and only relays requests to the agent.
+- Each site, PHP pool, cron job and file operation runs as the account's own Unix user.
+- Service configuration is generated from the database in `/var/lib/freepanel`, so manual edits to generated files are overwritten. `freepanel rebuild` regenerates everything.
+
+It uses Apache, PHP-FPM, MariaDB, BIND, Postfix, Dovecot, Rspamd, Pure-FTPd, Roundcube, phpMyAdmin, Certbot, Fail2ban and UFW from the Ubuntu archive. The panel is written in Python with no third-party modules other than Ubuntu's Gunicorn.
+
+## Command line
+
+```sh
+freepanel status          # services at a glance
+freepanel admin NAME      # create an administrator or reset their password
+freepanel rebuild         # regenerate all service configuration
+freepanel calls           # list every API call
+freepanel call NAME k=v   # run one
+```
+
+## Not included
+
+Compared with cPanel, there is no Web Disk (WebDAV), calendar and contacts server, Mailman-style mailing lists, BoxTrapper, sender rewriting (SRS) for forwarded mail, cPanel backup import, or way to change an account's main domain. Disk limits are checked by the panel, and enforced by the system only when the filesystem has user quotas turned on.
+
+## Development
+
+```sh
+python build.py                                 # writes dist/freepanel-install.sh
+bash tests/install-in-wsl.sh DISTRO             # installs into a disposable WSL distro
+bash tests/run.sh DISTRO [section ... | apps-all]
+```
+
+The tests create and delete accounts. Never run them against a real server.

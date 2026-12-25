@@ -1,0 +1,311 @@
+"""End-to-end tests against an installed panel. Run as root ON a disposable test server: python3 e2e.py [section ...]
+Each section makes its own hosting account, so sections can run side by side."""
+import base64, ftplib, hashlib, hmac, http.client, imaplib, json, os, re, smtplib, socket, ssl, struct, subprocess, sys, time, traceback, urllib.parse
+from email.message import EmailMessage
+CTX = ssl._create_unverified_context(); PW = "Test-Passw0rd-1"; UPW = "Tenant-Passw0rd-2"
+IP = subprocess.run("ip -4 -o addr show eth0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'", shell=True, capture_output=True, text=True).stdout.strip()
+RES = []
+
+
+def sh(c, **k): return subprocess.run(c, shell=True, capture_output=True, text=True, **k)
+def outside(c):
+    """Run a command from a separate network namespace, so the server sees it as a remote host."""
+    n = "hdt%d" % os.getpid(); sh("ip netns add {0}; ip link add {0}a type veth peer name {0}b; ip link set {0}b netns {0}; ip addr add 10.213.7.1/24 dev {0}a; ip link set {0}a up; ip -n {0} addr add 10.213.7.2/24 dev {0}b; ip -n {0} link set {0}b up; ip -n {0} route add default via 10.213.7.1".format(n)); time.sleep(1)
+    try: return sh("ip netns exec %s %s" % (n, c)).stdout
+    finally: sh("ip netns del " + n)
+def ok(name, cond, info=""):
+    RES.append(bool(cond)); print(("  ok    " if cond else "  FAIL  ") + name + ("" if cond else "   -> " + str(info)[:500]), flush=True)
+
+
+class Panel:
+    def __init__(self, port=2083): self.port, self.cookie, self.bearer = port, "", ""
+    def raw(self, method, path, body=None, headers=None):
+        c = http.client.HTTPSConnection("127.0.0.1", self.port, context=CTX, timeout=90)
+        h = {"X-FreePanel": "1", **({"Cookie": self.cookie} if self.cookie else {}), **({"Authorization": "Bearer " + self.bearer} if self.bearer else {}), **(headers or {})}
+        c.request(method, path, body, {k: v for k, v in h.items() if v is not None}); r = c.getresponse(); b = r.read()
+        if r.getheader("Set-Cookie"): self.cookie = r.getheader("Set-Cookie").split(";")[0]
+        return r, b
+    def __call__(self, call, **a): return json.loads(self.raw("POST", "/api/" + call, json.dumps(a))[1])
+    def do(self, call, **a):
+        r = self(call, **a)
+        if "error" in r: raise AssertionError(call + ": " + r["error"])
+        return r["result"]
+    def job(self, call, **a):
+        j = self.do(call, **a)["job"]
+        for _ in range(240):
+            r = self.do("me.jobs", id=j)
+            if r["status"] != "running": return r
+            time.sleep(.5)
+        return r
+
+
+def admin():
+    p = Panel(2087); p.do("login", username="admin", password=PW); return p
+def account(ad, name, dom, pkg="Unlimited"):
+    pk = {p["name"]: p["id"] for p in ad.do("packages.list")["packages"]}
+    old = [a for a in ad.do("accounts.list") if a["username"] == name]
+    if old: ad.do("accounts.delete", id=old[0]["id"], confirm=name)
+    r = ad.do("accounts.create", username=name, domain=dom, password=UPW, email="owner@example.com", package_id=pk[pkg])
+    p = Panel(); p.do("login", username=name, password=UPW); p.id = r["id"]; p.main = p.do("domains.list")["domains"][0]["id"]; return p
+def site(host, path="/", tls=False, headers=None, method="GET", body=None):
+    c = http.client.HTTPSConnection("127.0.0.1", 443, context=CTX, timeout=30) if tls else http.client.HTTPConnection("127.0.0.1", 80, timeout=30)
+    if tls:
+        s = socket.create_connection(("127.0.0.1", 443), 30); c.sock = CTX.wrap_socket(s, server_hostname=host)
+    c.request(method, path, body, {"Host": host, **(headers or {})}); r = c.getresponse(); b = r.read().decode("utf-8", "replace"); return r.status, b, r
+def put(p, path, text): return p.do("files.op", op="write", path=path, content=text)
+
+
+def t_auth(ad):
+    p = account(ad, "tauth", "auth.test")
+    r, b = Panel().raw("GET", "/"); ok("interface loads", r.status == 200 and b'data-portal="user"' in b); ok("CSP header", "default-src 'self'" in r.getheader("Content-Security-Policy", ""))
+    r, _ = Panel(2087).raw("GET", "/xterm.js"); ok("terminal component served", r.status == 200, r.status)
+    ok("no session is refused", Panel()("domains.list").get("code") == 401)
+    ok("wrong password refused", Panel()("login", username="tauth", password="nope").get("code") == 401)
+    ok("user cannot sign in to manager", Panel(2087)("login", username="tauth", password=UPW).get("code") == 403)
+    ok("user cannot call admin API", p("admin.status").get("code") == 403); ok("user cannot list accounts", p("accounts.list").get("code") == 403)
+    ad2 = admin(); ad2.port = 2083; ad2.cookie = ad2.cookie.replace("hd_admin", "hd_user"); ok("manager session is not valid on user port", ad2("me.info").get("code") == 401)
+    r, b = p.raw("POST", "/api/me.info", "{}", {"X-FreePanel": None}); ok("cross-site style request refused", r.status == 403)
+    r, _ = p.raw("GET", "/api/files.download?path=public_html/index.html", headers={"Sec-Fetch-Site": "cross-site"}); ok("cross-site download refused", r.status == 403)
+    for bad in ("/../web.py", "/%2e%2e/web.py", "/index.html/../../core.py"): ok("static traversal " + bad, Panel().raw("GET", bad)[0].status == 404)
+    t = p.do("me.token_create", name="ci")["token"]; q = Panel(); q.bearer = t; ok("API token works", q.do("me.info")["username"] == "tauth"); ok("token cannot make tokens", "error" in q("me.token_create", name="x"))
+    p.do("me.token_delete", id=p.do("me.sessions")["tokens"][0]["id"]); ok("revoked token refused", q("me.info").get("code") == 401)
+    s = p.do("me.2fa_start"); ok("2FA QR image", s["qr"].startswith("data:image/png;base64,iVBOR"))
+    def code(o=0): h = hmac.new(base64.b32decode(s["secret"]), struct.pack(">Q", int(time.time() // 30) + o), hashlib.sha1).digest(); k = h[-1] & 15; return "%06d" % ((struct.unpack(">I", h[k:k + 4])[0] & 0x7fffffff) % 10**6)
+    c = code(-1); p.do("me.2fa_enable", code=c); n = Panel(); ok("2FA asked for", n.do("login", username="tauth", password=UPW).get("need_code")); ok("2FA code cannot be replayed", "error" in n("login", username="tauth", password=UPW, code=c))
+    ok("2FA sign-in", "result" in n("login", username="tauth", password=UPW, code=code(1))); p.do("me.2fa_disable", password=UPW)
+    ok("login-as ticket", True); tk = ad.do("accounts.login_as", id=p.id)["ticket"]; v = Panel(); v.do("ticket", ticket=tk); i = v.do("me.info"); ok("admin acts as account", i["username"] == "tauth" and i["actor"] == "admin"); ok("ticket works once", "error" in Panel()("ticket", ticket=tk)); ok("impersonator cannot change password", "error" in v("me.password", current=UPW, password="Another-Passw0rd"))
+    p.do("me.password", current=UPW, password="Changed-Passw0rd-3"); ok("password change signs others out", v("me.info").get("code") == 401); ok("new password works", "result" in Panel()("login", username="tauth", password="Changed-Passw0rd-3")); ok("old one does not", "error" in Panel()("login", username="tauth", password=UPW))
+    ad.do("accounts.modify", id=p.id, role="reseller", reseller_accounts=1); rs = Panel(2087); rs.do("login", username="tauth", password="Changed-Passw0rd-3")
+    ok("reseller sees only own accounts", rs.do("accounts.list") == []); ok("reseller blocked from server calls", rs("admin.status").get("code") == 403); other = next((a for a in ad.do("accounts.list") if a["username"] != "tauth"), None)
+    if other: ok("reseller cannot touch others", rs("accounts.modify", id=other["id"], password="Hacked-Passw0rd-1").get("code") == 404)
+    pk = rs.do("packages.list")["packages"][0]["id"]; r = rs.do("accounts.create", username="tresold", domain="resold.test", password=UPW, email="a@example.com", package_id=pk); ok("reseller creates account", r["id"])
+    ok("reseller account limit", "error" in rs("accounts.create", username="tresold2", domain="resold2.test", password=UPW, email="a@example.com", package_id=pk)); ok("reseller cannot promote", "error" in rs("accounts.modify", id=r["id"], role="reseller")); rs.do("accounts.delete", id=r["id"], confirm="tresold"); ok("home removed", not os.path.exists("/home/tresold"))
+    ad.do("accounts.delete", id=p.id, confirm="tauth"); ok("audit log recorded", any(a["action"] == "accounts.delete" for a in ad.do("admin.audit"))); ok("passwords not in audit", UPW not in json.dumps(ad.do("admin.audit")))
+
+
+def t_web(ad):
+    p = account(ad, "tweb", "web.test"); d = p.main
+    s, b, _ = site("web.test"); ok("site answers", s == 200 and "This site is ready" in b, (s, b)); ok("www alias", site("www.web.test")[0] == 200); ok("HTTPS", site("web.test", tls=True)[0] == 200); ok("unknown host gets default page", "Nothing here yet" in site("nobody.test")[1])
+    put(p, "public_html/i.php", "<?php echo posix_getpwuid(posix_geteuid())['name'],'|',PHP_VERSION,'|',ini_get('memory_limit');"); s, b, _ = site("web.test", "/i.php"); ok("PHP runs as the account", b.startswith("tweb|"), b)
+    p.do("php.set", values={"memory_limit": 200}); ok("PHP setting applied", site("web.test", "/i.php")[1].endswith("|200M"), site("web.test", "/i.php")[1])
+    put(p, "public_html/.htaccess", "RewriteEngine On\nRewriteRule ^pretty$ /i.php [L]\n"); ok(".htaccess rewriting", site("web.test", "/pretty")[1].startswith("tweb|"))
+    sub = p.do("domains.add", type="sub", name="blog", parent=d)["id"]; ok("subdomain", site("blog.web.test")[0] == 200); p.do("domains.add", type="alias", name="webalias.test", parent=d); ok("alias shows same site", site("webalias.test", "/i.php")[1].startswith("tweb|"))
+    ad2 = p.do("domains.add", type="addon", name="addon.test")["id"]; ok("addon domain", "addon.test" in site("addon.test")[1])
+    p.do("domains.update", id=d, https_redirect=True, hsts=True); s, _, r = site("web.test", "/x"); ok("force HTTPS", s == 301 and r.getheader("Location") == "https://web.test/x", r.getheader("Location")); ok("HSTS", "max-age" in (site("web.test", tls=True)[2].getheader("Strict-Transport-Security") or ""))
+    os.makedirs("/var/www/freepanel-acme/.well-known/acme-challenge", exist_ok=True); open("/var/www/freepanel-acme/.well-known/acme-challenge/tok", "w").write("proof"); ok("ACME challenge reachable despite redirect", site("web.test", "/.well-known/acme-challenge/tok")[1] == "proof", site("web.test", "/.well-known/acme-challenge/tok")[:2]); p.do("domains.update", id=d, https_redirect=False)
+    r = p.job("ssl.issue", id=d); ok("certificate request explains missing DNS", r["status"] == "failed" and ("terms" in r["log"] or "does not point" in r["log"]), r)
+    p.do("redirects.add", domain_id=d, path="/old", target="https://example.com/new?a=1", code=302); s, _, r = site("web.test", "/old"); ok("redirect", s == 302 and r.getheader("Location") == "https://example.com/new?a=1", (s, r.getheader("Location")))
+    put(p, "public_html/404.html", "custom missing"); p.do("domains.errors", id=d, pages={"404": "/404.html"}); ok("custom error page", site("web.test", "/nope")[:2] == (404, "custom missing"))
+    p.do("domains.mime", id=d, items=[{"type": "text/x-demo", "ext": "demo"}]); put(p, "public_html/a.demo", "x"); ok("MIME type", site("web.test", "/a.demo")[2].getheader("Content-Type") == "text/x-demo")
+    p.do("files.op", op="mkdir", path="public_html/dir"); ok("no listing by default", site("web.test", "/dir/")[0] == 403); p.do("domains.update", id=d, indexes=True); ok("folder listing", site("web.test", "/dir/")[0] == 200)
+    put(p, "public_html/p.png", "x"); p.do("domains.hotlink", id=d, on=True, allow="friend.test"); ok("hotlink blocked", site("web.test", "/p.png", headers={"Referer": "http://evil.test/"})[0] == 403); ok("hotlink own site ok", site("web.test", "/p.png", headers={"Referer": "http://web.test/a"})[0] == 200); ok("hotlink friend ok", site("web.test", "/p.png", headers={"Referer": "https://www.friend.test/a"})[0] == 200); ok("hotlink lookalike blocked", site("web.test", "/p.png", headers={"Referer": "http://web.test.evil.test/"})[0] == 403)
+    p.do("domains.update", id=d, modsec=True); ok("firewall blocks attack", site("web.test", "/?q=" + urllib.parse.quote("<script>alert(1)</script>"))[0] == 403); ok("firewall allows normal", site("web.test", "/i.php?q=hello")[0] == 200, site("web.test", "/i.php?q=hello")[:2]); p.do("domains.update", id=d, modsec=False)
+    p.do("ipblock.add", ip="127.0.0.1"); ok("IP blocker", site("web.test")[0] == 403); p.do("ipblock.delete", id=p.do("ipblock.list")[0]["id"]); ok("unblocked", site("web.test")[0] == 200)
+    p.do("privacy.set", dir="public_html/dir", user="vip", password="Vip-Passw0rd-1"); ok("directory privacy on", site("web.test", "/dir/")[0] == 401); ok("directory privacy login", site("web.test", "/dir/", headers={"Authorization": "Basic " + base64.b64encode(b"vip:Vip-Passw0rd-1").decode()})[0] == 200); p.do("privacy.set", dir="public_html/dir", user="vip"); ok("privacy off", site("web.test", "/dir/")[0] == 200)
+    sh("openssl req -x509 -newkey rsa:2048 -nodes -days 9 -subj /CN=custom-cert -keyout /tmp/k -out /tmp/c"); c, k = open("/tmp/c").read(), open("/tmp/k").read(); p.do("ssl.install", id=d, cert=c, key=k); x = socket.create_connection(("127.0.0.1", 443)); w = CTX.wrap_socket(x, server_hostname="web.test"); ok("custom certificate served", b"custom-cert" in w.getpeercert(True)); w.close()
+    sh("openssl genrsa -out /tmp/k2 2048"); ok("mismatched key refused", "match" in p("ssl.install", id=d, cert=c, key=open("/tmp/k2").read()).get("error", ""))
+    put(p, "public_html/.git/config" if not p.do("files.op", op="mkdir", path="public_html/.git") else "", "secret"); ok(".git hidden", site("web.test", "/.git/config")[0] == 403)
+    # hostile input must neither break nor escape the generated configuration
+    for call, a in (("redirects.add", dict(domain_id=d, path='/x" \n', target="http://a.test")), ("redirects.add", dict(domain_id=d, path="/x", target='http://a.test/" "')), ("domains.update", dict(id=d, docroot="../../etc")), ("domains.update", dict(id=d, docroot='x"\nInclude /etc/shadow')), ("domains.errors", dict(id=d, pages={"404": "/a b"})), ("domains.add", dict(type="addon", name="gmail.com")), ("domains.add", dict(type="addon", name="a\nb.test")), ("ipblock.add", dict(ip="1.2.3.4\nRequire all granted"))): ok("rejected: %s" % (call + " " + json.dumps(a)[:60]), "error" in p(call, **a))
+    ok("Apache config still valid", "Syntax OK" in sh("apache2ctl configtest").stderr); p.do("domains.delete", id=ad2); ok("addon removed", "Nothing here yet" in site("addon.test")[1])
+    sh("systemctl start freepanel-agent"); site("web.test"); v = p.do("stats.visitors", domain_id=d); ok("visitor stats", v["total"] > 10 and v["pages"]); r, b = p.raw("GET", "/api/stats.report?domain_id=%d" % d); ok("full statistics report", r.status == 200 and b"GoAccess" in b and "sandbox" in r.getheader("Content-Security-Policy"), (r.status, b[:300]))
+    ad.do("accounts.suspend", id=p.id, on=True, reason="test"); ok("suspended page", site("web.test")[0] == 503 and "suspended" in site("web.test")[1], site("web.test")[:2]); ok("suspended session ended", p("me.info").get("code") == 401); ok("suspended cannot sign in", "suspended" in Panel()("login", username="tweb", password=UPW).get("error", "")); ad.do("accounts.suspend", id=p.id, on=False); ok("unsuspended", site("web.test")[0] == 200)
+
+
+def t_isolation(ad):
+    a, b = account(ad, "tiso1", "iso1.test"), account(ad, "tiso2", "iso2.test"); put(b, "public_html/config.php", "<?php $secret='victim-secret';"); vic = "/home/tiso2/public_html/config.php"
+    put(a, "public_html/r.php", "<?php foreach(['%s','/var/lib/freepanel/panel.db','/etc/dovecot/freepanel.passwd','/etc/freepanel/ssl/server.key','/etc/shadow','/run/php/hd-tiso2-'.PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION.'.sock'] as $f) echo @file_get_contents($f)===false?'no,':'LEAK:'.$f; $s=@stream_socket_client('unix:///run/php/hd-tiso2-'.PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION.'.sock'); echo $s?'LEAK-fpm':'no,'; $s=@stream_socket_client('unix:///run/freepanel/agent.sock'); echo $s?'LEAK-agent':'no'; echo @scandir('/home/tiso2')?'LEAK-dir':''; " % vic); r = site("iso1.test", "/r.php")[1]; ok("PHP cannot reach other accounts or secrets", "LEAK" not in r and r.count("no") >= 8, r)
+    v = sh("ls /etc/php").stdout.split()[-1]
+    put(a, "public_html/.htaccess", 'Options +FollowSymLinks\n<Files "x.txt">\nSetHandler "proxy:unix:/run/php/hd-tiso2-%s.sock|fcgi://localhost/"\n</Files>\n' % v); put(a, "public_html/x.txt", "<?php echo 'PWNED '.get_current_user().posix_geteuid(); readfile('%s');" % vic); r = site("iso1.test", "/x.txt"); ok("htaccess cannot use another account's PHP", "victim-secret" not in r[1] and "PWNED" not in r[1], r[:2])
+    sh("runuser -u tiso1 -- ln -s %s /home/tiso1/public_html/link.txt; runuser -u tiso1 -- ln -s /home/tiso2 /home/tiso1/public_html/ld; runuser -u tiso1 -- ln -s / /home/tiso1/rootlink" % vic); ok("symlink over the web", "victim-secret" not in site("iso1.test", "/link.txt")[1] and site("iso1.test", "/ld/public_html/config.php")[0] in (403, 404))
+    for path in ("../tiso2/public_html/config.php", "/../../etc/passwd", "public_html/link.txt", "rootlink/etc/passwd"): ok("file manager refuses " + path, "error" in a("files.op", op="read", path=path))
+    r, body = a.raw("GET", "/api/files.download?path=rootlink/etc/passwd"); ok("download refuses symlink escape", b"root:" not in body, body[:200]); ok("write through symlink refused", "error" in a("files.op", op="write", path="rootlink/tmp/evil", content="x"))
+    dom_b = b.main
+    for c, x in (("dns.list", dict(domain_id=dom_b)), ("dns.save", dict(domain_id=dom_b, name="x", type="A", value="1.2.3.4")), ("domains.update", dict(id=dom_b, indexes=True)), ("ssl.issue", dict(id=dom_b)), ("mail.create", dict(domain_id=dom_b, local="x", password=UPW)), ("ftp.create", dict(local="x", domain_id=dom_b, password=UPW)), ("stats.visitors", dict(domain_id=dom_b)), ("domains.delete", dict(id=dom_b)), ("domains.add", dict(type="sub", name="x", parent=dom_b))): ok("no access to other account: " + c, a(c, **x).get("code") == 404, a(c, **x))
+    ok("cannot claim subdomain of another account", "belongs" in a("domains.add", type="addon", name="shop.iso2.test").get("error", "")); ok("cannot claim server hostname", "error" in a("domains.add", type="addon", name="server.panel.test"))
+    b.do("db.wizard", name="shop", user="shop", password="Shop-Passw0rd-1"); bd = b.do("db.list"); ok("no access to other database", a("db.delete", id=bd["databases"][0]["id"]).get("code") == 404); ok("cannot name database outside prefix", a.do("db.create", name="tiso2_x")["name"] == "tiso1_tiso2_x")
+    r = a.do("db.wizard", name="d", user="u", password="Db-Passw0rd-11"); x = sh("mariadb -h 127.0.0.1 -u tiso1_u -pDb-Passw0rd-11 -e 'show databases; select * from mysql.user'"); ok("database user confined", "tiso2" not in x.stdout and x.returncode, x.stdout)
+    ok("processes run separately", sh("runuser -u tiso1 -- cat /proc/$(pgrep -u freepanel -o)/environ").returncode != 0); ok("agent socket closed to users", sh("runuser -u tiso1 -- python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('/run/freepanel/agent.sock')\"").returncode != 0); ok("root CLI refused to users", sh("runuser -u tiso1 -- freepanel status").returncode != 0)
+
+
+def t_files(ad):
+    p = account(ad, "tfiles", "files.test"); f = lambda op, **a: p.do("files.op", op=op, **a)
+    data = os.urandom(3_000_000); r, b = p.raw("POST", "/api/files.upload?" + urllib.parse.urlencode(dict(dir="public_html", name="big ünï.bin")), data); ok("upload", r.status == 200, b); r, b = p.raw("GET", "/api/files.download?" + urllib.parse.urlencode(dict(path="public_html/big ünï.bin"))); ok("download matches", b == data); ok("upload owned by account", sh("stat -c %U '/home/tfiles/public_html/big ünï.bin'").stdout.strip() == "tfiles")
+    f("mkdir", path="a"); f("mkdir", path="a/b"); f("touch", path="a/n.txt"); m = f("write", path="a/n.txt", content="héllo")["mtime"]; ok("timestamps survive JavaScript", isinstance(m, str)); ok("edit and read", f("read", path="a/n.txt")["content"] == "héllo"); f("write", path="a/n.txt", content="v2"); ok("stale edit refused", "changed on disk" in p("files.op", op="write", path="a/n.txt", content="old", mtime=str(int(m) - 1)).get("error", ""))
+    f("copy", dir="a", names=["n.txt"], to="a/b"); f("rename", path="a/b/n.txt", to="a/b/m.txt"); ok("copy and rename", [i["name"] for i in f("list", dir="a/b")["items"]] == ["m.txt"])
+    for ext in ("zip", "tar.gz"): n = f("compress", dir="", names=["a"], archive="x." + ext)["name"]; f("extract", path=n, to="out-" + ext); ok("compress/extract " + ext, os.path.exists("/home/tfiles/out-%s/a/b/m.txt" % ext))
+    f("chmod", dir="a", names=["n.txt"], mode="600"); ok("chmod", oct(os.stat("/home/tfiles/a/n.txt").st_mode & 0o777) == "0o600"); f("delete", dir="a", names=["n.txt"]); ok("delete goes to trash", os.path.exists("/home/tfiles/.trash/n.txt")); ok("search", any(i["path"].endswith("m.txt") for i in f("search", dir="", query="héllo", content=True)["items"]) or any(i["path"].endswith("m.txt") for i in f("search", dir="", query="m.txt")["items"])); ok("disk usage", f("du", dir="")["total"] > 3_000_000)
+    sh("cd /tmp && python3 - <<'X'\nimport tarfile,io\nt=tarfile.open('/home/tfiles/evil.tar','w')\ni=tarfile.TarInfo('../../tmp/pwned-tar');i.size=1;t.addfile(i,io.BytesIO(b'x'));t.close()\nX\nchown tfiles /home/tfiles/evil.tar"); ok("malicious archive refused", "error" in p("files.op", op="extract", path="evil.tar", to="e") and not os.path.exists("/tmp/pwned-tar"))
+    p.do("ftp.create", local="dev", domain_id=p.main, password="Ftp-Passw0rd-1", dir="public_html"); import io
+    def ftp(u, w): c = ftplib.FTP_TLS(context=CTX, timeout=20); c.connect("127.0.0.1", 21); c.login(u, w); c.prot_p(); return c
+    c = ftp("dev@files.test", "Ftp-Passw0rd-1"); c.storbinary("STOR ftp.txt", io.BytesIO(b"via ftp")); ok("FTP upload is on the site", site("files.test", "/ftp.txt")[1] == "via ftp"); 
+    try: c.cwd("/../.."); inside = "public_html" not in c.nlst()
+    except ftplib.all_errors: inside = True
+    ok("FTP account confined to folder", inside); c.close(); c = ftp("tfiles", UPW); ok("main account FTP", "public_html" in c.nlst()); c.close()
+    try: q = ftplib.FTP(timeout=10); q.connect("127.0.0.1", 21); q.login("dev@files.test", "Ftp-Passw0rd-1"); bad = True
+    except ftplib.all_errors: bad = False
+    ok("FTP without TLS refused", not bad)
+    p.do("cron.save", when="*/5 * * * *", command="echo hi > /dev/null"); j = p.do("cron.list")["jobs"]; ok("cron job", len(j) == 1 and "echo hi" in sh("crontab -u tfiles -l").stdout); p.do("cron.save", when="@daily", command="true", line=j[0]["line"]); ok("cron edit", p.do("cron.list")["jobs"][0]["when"] == "@daily"); ok("cron rejects newline", "error" in p("cron.save", when="* * * * *", command="a\n* * * * * b")); p.do("cron.delete", line="@daily true"); ok("cron delete", p.do("cron.list")["jobs"] == [])
+    sh("rm -f /tmp/id*; ssh-keygen -q -t ed25519 -N '' -f /tmp/id"); p.do("ssh.key_add", line=open("/tmp/id.pub").read().strip()); r = sh("ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/id tfiles@127.0.0.1 whoami"); ok("SSH with key", r.stdout.strip() == "tfiles", r.stderr)
+    t = p.do("term.open")["id"]; p.do("term.resize", id=t, rows=30, cols=100); p.do("term.write", id=t, data="echo me-$(whoami)-$((6*7)); tty\r"); out = b""; pos = 0
+    for _ in range(12):
+        r = p.do("term.read", id=t, pos=pos); pos = r["pos"]; out += base64.b64decode(r["data"])
+        if b"me-tfiles-42" in out and b"/dev/pts" in out: break
+    ok("terminal", b"me-tfiles-42" in out and b"/dev/pts" in out, out); q = account(ad, "tfiles2", "files2.test", "Starter"); ok("terminal not shared", q("term.read", id=t).get("code") == 404); ok("terminal needs shell access", "error" in q("term.open")); p.do("term.close", id=t)
+    ok("root terminal needs password", "error" in ad("admin.term_open", password="wrong")); t = ad.do("admin.term_open", password=PW)["id"]; ad.do("term.write", id=t, data="id -un\r"); time.sleep(1.5); ok("root terminal", b"root" in base64.b64decode(ad.do("term.read", id=t)["data"])); ad.do("term.close", id=t)
+    sh("rm -rf /home/tfiles/src.git; runuser -u tfiles -- sh -c 'export HOME=/home/tfiles; cd ~ && git init -q -b main src && cd src && git config user.email a@b.c && git config user.name x && echo one > page.txt && git add . && git commit -qm first'"); g = "ssh://tfiles@127.0.0.1/home/tfiles/src"; sh("cp /tmp/id /home/tfiles/.ssh/id_ed25519; chown tfiles: /home/tfiles/.ssh/id_ed25519; chmod 600 /home/tfiles/.ssh/id_ed25519")
+    r = p.job("git.clone", url=g, dir="repo", deploy="cp page.txt ~/public_html/"); ok("git clone and deploy", r["status"] == "done" and site("files.test", "/page.txt")[1] == "one\n", r); sh("runuser -u tfiles -- sh -c 'cd /home/tfiles/src && echo two > page.txt && git -c user.email=a@b.c -c user.name=x commit -qam second'"); r = p.job("git.pull", id=p.do("git.list")[0]["id"]); ok("git pull deploys", site("files.test", "/page.txt")[1] == "two\n", r); ok("git ext:: refused", "error" in p("git.clone", url="ext::sh -c id", dir="z"))
+    ok("package limit enforced", "limit" in [q("domains.add", type="addon", name="l%d.test" % i) for i in range(2)][1].get("error", ""))
+
+
+def t_mail(ad):
+    p = account(ad, "tmail", "mail1.test"); d = p.main
+    for l in ("bob", "amy", "away"): p.do("mail.create", domain_id=d, local=l, password="Mail-Passw0rd-1", quota_mb=50)
+    def send(frm, to, subj, body="hello", user="bob@mail1.test", port=587, extra=None):
+        m = EmailMessage(); m["From"] = frm; m["To"] = to; m["Subject"] = subj; m["Message-ID"] = "<%s@mail1.test>" % os.urandom(8).hex(); m["Date"] = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime()); m.set_content(body)
+        s = smtplib.SMTP("127.0.0.1", 587, timeout=30) if port == 587 else smtplib.SMTP_SSL("127.0.0.1", 465, timeout=30, context=CTX)
+        if port == 587: s.starttls(context=CTX)
+        s.login(user, "Mail-Passw0rd-1"); s.send_message(m, frm, to); s.quit()
+    def box(user, folder="INBOX", want="", tries=30):
+        for _ in range(tries):
+            try:
+                i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); i.login(user, "Mail-Passw0rd-1"); i.select(folder); ids = i.search(None, "ALL")[1][0].split(); L = [i.fetch(x, "(RFC822)")[1][0][1].decode("utf-8", "replace") for x in ids]; i.logout()
+                if any(want in x for x in L): return next(x for x in L if want in x)
+            except Exception as e: err = e
+            time.sleep(.5)
+        return ""
+    send("bob@mail1.test", "amy@mail1.test", "first message"); m = box("amy@mail1.test", want="first message"); ok("send (587) and receive (IMAP)", m, sh("journalctl -t postfix/lmtp -t postfix/submission/smtpd -t dovecot -n 15 --no-pager").stdout[-900:]); ok("DKIM signed", "DKIM-Signature" in m and "d=mail1.test" in m, m[:600]); ok("stored in account's home as account", sh("find /home/tmail/mail/mail1.test/amy -type f -user tmail | wc -l").stdout.strip() != "0")
+    send("bob@mail1.test", "amy@mail1.test", "over 465", port=465); ok("send (465)", box("amy@mail1.test", want="over 465"))
+    try: send("amy@mail1.test", "bob@mail1.test", "forged"); ok("cannot send as someone else", False)
+    except smtplib.SMTPException: ok("cannot send as someone else", True)
+    s = smtplib.SMTP(IP, 25, timeout=20); s.ehlo("x.test"); s.mail("a@example.com"); c, _ = s.rcpt("victim@example.org"); ok("not an open relay", c >= 500, c); c, _ = s.rcpt("nosuch@mail1.test"); ok("unknown address rejected", c >= 500, c); s.close()
+    try: s = smtplib.SMTP("127.0.0.1", 587, timeout=20); s.ehlo("x"); s.login("bob@mail1.test", "Mail-Passw0rd-1"); ok("no sign-in without TLS", False)
+    except (smtplib.SMTPException, OSError): ok("no sign-in without TLS", True)
+    p.do("mail.forward_add", domain_id=d, local="sales", dest="amy@mail1.test"); p.do("mail.list_save", domain_id=d, local="team", members="amy@mail1.test\naway@mail1.test"); p.do("mail.domain", domain_id=d, catchall="bob@mail1.test"); time.sleep(1)
+    send("bob@mail1.test", "sales@mail1.test", "to-forwarder"); ok("forwarder", box("amy@mail1.test", want="to-forwarder")); send("bob@mail1.test", "team@mail1.test", "to-list"); ok("mailing list", box("amy@mail1.test", want="to-list") and box("away@mail1.test", want="to-list")); send("amy@mail1.test", "whatever@mail1.test", "to-catchall", user="amy@mail1.test"); ok("catch-all", box("bob@mail1.test", want="to-catchall")); ok("catch-all leaves real mailboxes alone", "to-forwarder" not in box("bob@mail1.test", want="to-catchall"))
+    M = {x["local"]: x for x in p.do("mail.list")["mailboxes"]}; p.do("mail.filter_add", id=M["amy"]["id"], field="subject", op="contains", value='in"voice', action="folder", arg="Bills"); send("bob@mail1.test", "amy@mail1.test", 'in"voice 7'); ok("filter to folder", box("amy@mail1.test", "Bills", 'in"voice 7'))
+    p.do("mail.autoreply", id=M["away"]["id"], on=True, subject="On holiday", body='Back "soon"\n.\nBye'); send("bob@mail1.test", "away@mail1.test", "are you there"); ok("auto-reply", 'Back "soon"' in box("bob@mail1.test", want="On holiday"))
+    s = smtplib.SMTP(IP, 25, timeout=30); s.ehlo("x.test"); 
+    try: s.sendmail("spam@example.com", ["amy@mail1.test"], "From: spam@example.com\r\nTo: amy@mail1.test\r\nSubject: gt\r\n\r\nXJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X\r\n"); ok("spam rejected", False, "accepted")
+    except smtplib.SMTPException as e: ok("spam rejected", "5" in str(e)[:12] or "spam" in str(e).lower(), e)
+    p.do("mail.update", id=M["away"]["id"], suspended=True); time.sleep(1.5)
+    try: i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); i.login("away@mail1.test", "Mail-Passw0rd-1"); ok("suspended mailbox", False)
+    except imaplib.IMAP4.error: ok("suspended mailbox", True)
+    i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); i.login("amy@mail1.test", "Mail-Passw0rd-1"); ok("mailbox quota active", b"51200" in i.getquotaroot("INBOX")[1][1][0], i.getquotaroot("INBOX")); i.logout()
+    pk = ad.do("packages.list")["packages"]; L = dict(pk[0]["limits"], mail_hour=3); ad("packages.save", name="tmail-low", limits=L); pid = [x["id"] for x in ad.do("packages.list")["packages"] if x["name"] == "tmail-low"][0]; ad.do("accounts.modify", id=p.id, package_id=pid)
+    try: [send("bob@mail1.test", "amy@mail1.test", "n%d" % k) for k in range(5)]; ok("hourly sending limit", False)
+    except smtplib.SMTPException as e: ok("hourly sending limit", "limit" in str(e), e)
+    ok("delivery tracking", any(t["to"] == "amy@mail1.test" and t["status"] == "sent" for e in p.do("mail.track") for t in e["to"])); o = account(ad, "tmail2", "mail2.test"); ok("tracking is private", o.do("mail.track") == [])
+    put(p, "public_html/m.php", "<?php var_dump(mail('amy@mail1.test','from-php','x','From: bob@mail1.test'));"); site("mail1.test", "/m.php"); ok("PHP mail()", box("amy@mail1.test", want="from-php"))
+    c = http.client.HTTPSConnection("127.0.0.1", 443, context=CTX, timeout=30); c.request("GET", "/webmail/", headers={"Host": "server.panel.test"}); r = c.getresponse(); b = r.read().decode(); ck = "; ".join(x.split(";")[0] for x in r.headers.get_all("Set-Cookie") or []); tok = re.search(r'name="_token" value="([^"]+)"', b); ok("webmail loads", r.status == 200 and tok, (r.status, b[:300]))
+    if tok:
+        c.request("POST", "/webmail/?_task=login", urllib.parse.urlencode(dict(_task="login", _action="login", _token=tok[1], _user="amy@mail1.test", _pass="Mail-Passw0rd-1")), {"Host": "server.panel.test", "Cookie": ck, "Content-Type": "application/x-www-form-urlencoded"}); r = c.getresponse(); r.read(); ok("webmail sign-in", r.status == 302 and "_task=mail" in (r.getheader("Location") or ""), (r.status, r.getheader("Location")))
+    r = p.do("mail.deliverability", domain_id=d); ok("deliverability report", len(r) == 5)
+
+
+def t_data(ad):
+    p = account(ad, "tdata", "data.test"); d = p.main; r = p.do("db.wizard", name="app", user="app", password="Db'Pass\"w0rd-1\\")
+    ok("database wizard", r["database"] == "tdata_app"); my = lambda q, u="tdata_app", w="Db'Pass\"w0rd-1\\", db="tdata_app": subprocess.run(["mariadb", "-N", "-h", "127.0.0.1", "-u", u, db, "-e", q], env={**os.environ, "MYSQL_PWD": w}, capture_output=True, text=True); x = my("create table t(a text); insert into t values('keep me é'); select * from t"); ok("database usable", "keep me é" in x.stdout, x.stderr)
+    L = p.do("db.list"); db, us = L["databases"][0], L["users"][0]; p.do("db.grant", db_id=db["id"], dbuser_id=us["id"], privs=["SELECT"]); ok("limited privileges", my("insert into t values('x')").returncode and not my("select 1").returncode); p.do("db.grant", db_id=db["id"], dbuser_id=us["id"], privs="ALL"); p.do("db.user_password", id=us["id"], password="Second-Passw0rd-2"); ok("change database password", not my("select 1", w="Second-Passw0rd-2").returncode); ok("repair", "OK" in p.do("db.maintain", id=db["id"], action="--auto-repair")["output"]); ok("remote access off by default", "error" in p("db.host_add", host="203.0.113.5"))
+    s = p.do("db.sso")["path"]; c = http.client.HTTPSConnection("127.0.0.1", 443, context=CTX, timeout=60); jar = {}
+    def get(u):
+        for _ in range(6):
+            c.request("GET", u, headers={"Host": "server.panel.test", "Cookie": "; ".join("%s=%s" % i for i in jar.items())}); r = c.getresponse(); b = r.read().decode("utf-8", "replace")
+            for v in r.headers.get_all("Set-Cookie") or []: k, _, w = v.split(";")[0].partition("="); jar[k] = w
+            if r.status in (301, 302) and r.getheader("Location"): u = urllib.parse.urljoin("https://server.panel.test" + u, r.getheader("Location")).replace("https://server.panel.test", "")
+            else: break
+        return r.status, b
+    st, b = get(s); ok("phpMyAdmin one-click", st == 200 and "tdata" in b and "pma_password" not in b, (st, re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", b))[-600:])); ok("phpMyAdmin link works once", get(s)[0] == 403)
+    dig = lambda n, t: sh("dig +short @%s %s %s" % (IP, n, t)).stdout.strip(); ok("DNS A", dig("data.test", "A") == IP, dig("data.test", "A")); ok("DNS MX", dig("data.test", "MX") == "10 mail.data.test."); ok("DNS DKIM", "v=DKIM1" in dig("freepanel._domainkey.data.test", "TXT")); ok("DNS NS", "ns1.panel.test." in dig("data.test", "NS"))
+    p.do("dns.save", domain_id=d, name="shop", type="CNAME", value="shops.example.com"); ok("add record", dig("shop.data.test", "CNAME") == "shops.example.com."); R = [x for x in p.do("dns.list", domain_id=d)["records"] if x["name"] == "shop"][0]; p.do("dns.save", domain_id=d, id=R["id"], name="shop", type="TXT", value='say "hi"; ok\\'); ok("TXT quoting", dig("shop.data.test", "TXT") == '"say \\"hi\\"; ok\\\\"', dig("shop.data.test", "TXT")); ok("long TXT", "result" in p("dns.save", domain_id=d, name="long", type="TXT", value="x" * 600))
+    ok("conflicting record rejected", "error" in p("dns.save", domain_id=d, name="www", type="A", value="1.2.3.4")); ok("zone unchanged after rejection", dig("www.data.test", "CNAME") == "data.test."); ok("injection rejected", "error" in p("dns.save", domain_id=d, name="x", type="TXT", value="a\n$INCLUDE /etc/shadow")); ok("no zone transfer", "Transfer failed" in sh("dig @%s data.test AXFR" % IP).stdout); ok("no open recursion", "REFUSED" in outside("dig @%s example.com A" % IP), outside("dig @%s example.com A" % IP))
+    p.do("dns.dnssec", domain_id=d, on=True)
+    for _ in range(20):
+        ds = p.do("dns.list", domain_id=d)["ds"]
+        if ds and "RRSIG" in sh("dig +dnssec @%s data.test SOA" % IP).stdout: break
+        time.sleep(.5)
+    ok("DNSSEC signing", " DS " in ds and "RRSIG" in sh("dig +dnssec @%s data.test SOA" % IP).stdout, ds)
+    p.do("mail.create", domain_id=d, local="kept", password="Mail-Passw0rd-1"); put(p, "public_html/keep.txt", "version 1"); r = p.job("backup.create"); ok("backup", r["status"] == "done", r["log"]); B = p.do("backup.list")[0]; put(p, "public_html/keep.txt", "version 2"); my("delete from t", w="Second-Passw0rd-2")
+    r = p.job("backup.restore", id=B["id"], what=["files", "databases"]); ok("restore files", site("data.test", "/keep.txt")[1] == "version 1", r["log"]); ok("restore database", "keep me é" in my("select * from t", w="Second-Passw0rd-2").stdout, r["log"]); rr, body = p.raw("GET", "/api/backup.download?id=%d" % B["id"]); ok("download backup", rr.status == 200 and len(body) == B["size"])
+    ad.do("accounts.delete", id=p.id, confirm="tdata"); time.sleep(2); ok("account fully removed", not os.path.exists("/home/tdata") and sh("id tdata").returncode and "tdata" not in sh("mariadb -N -e 'show databases; select user from mysql.user'").stdout and not dig("data.test", "A"))
+    b = [x for x in ad.do("admin.backups")["backups"] if x["username"] == "tdata"][0]; r = ad.job("admin.backup_restore", id=b["id"]); ok("recreate deleted account from backup", r["status"] == "done", r["log"]); ok("  site back", site("data.test", "/keep.txt")[1] == "version 1"); ok("  database and password back", "keep me é" in my("select * from t", w="Second-Passw0rd-2").stdout); ok("  DNS back", dig("data.test", "A") == IP); ok("  same panel password", "result" in Panel()("login", username="tdata", password=UPW))
+    i = imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=CTX); ok("  mailbox back", i.login("kept@data.test", "Mail-Passw0rd-1")[0] == "OK")
+
+
+def t_apps(ad):
+    p = account(ad, "tapps", "apps.test"); d = p.main; sub = p.do("domains.add", type="sub", name="node", parent=d)["id"]; sub2 = p.do("domains.add", type="sub", name="py", parent=d)["id"]
+    p.do("files.op", op="mkdir", path="napp"); put(p, "napp/server.js", "require('http').createServer((q,r)=>r.end('node '+process.env.GREETING+' '+require('os').userInfo().username)).listen(process.env.PORT,'127.0.0.1')"); p.do("apps.save", name="n", domain_id=sub, dir="napp", command="exec node server.js", env={"GREETING": 'he "said" $HOME'})
+    p.do("files.op", op="mkdir", path="papp"); put(p, "papp/app.py", "import os,http.server as h\nclass H(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b'python '+os.environ['USER'].encode())\nh.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n"); p.do("apps.save", name="p", domain_id=sub2, dir="papp", command="exec python3 app.py")
+    for _ in range(20):
+        a, b = site("node.apps.test")[1], site("py.apps.test")[1]
+        if a.startswith("node") and b.startswith("python"): break
+        time.sleep(.5)
+    ok("Node.js app", a == 'node he "said" $HOME tapps', a); ok("Python app", b == "python tapps", b); A = p.do("apps.list")["apps"]; ok("app status", all(x["state"] == "active" for x in A), A); p.do("apps.delete", id=A[0]["id"]); ok("app removed", len(sh("ls /etc/systemd/system | grep freepanel-app").stdout.split()) >= 1 and not os.path.exists("/etc/systemd/system/freepanel-app-%d.service" % A[0]["id"]))
+
+def install_app(ad, app, i, path=""):
+    n = "ta" + app[:9]; p = account(ad, n, app + ".test"); d = p.main; r = p.job("software.install", app=app, domain_id=d, path=path, title="Tom's \"Place\"", admin_user="tomadmin", admin_password="App-Passw0rd-12!", admin_email="tom@example.com")
+    ok(app + " installs", r["status"] == "done", r["log"][-1200:])
+    if r["status"] != "done": ok(app + " cleans up after failure", p.do("db.list")["databases"] == [] and "This site is ready" in site(app + ".test")[1]); return
+    I = p.do("software.list")["installed"][0]; H = {}; base = "/" + (path + "/" if path else "")
+    if I["setup"]:
+        ok(app + " locked for strangers", site(app + ".test", base)[0] == 401); H = {"Authorization": "Basic " + base64.b64encode(b"setup:" + re.search(r"Password: (\S+)", r["log"])[1].encode()).decode()}
+    u, jar = base, {}
+    for _ in range(6):
+        s, b, h = site(app + ".test", u, headers={**H, "Cookie": "; ".join("%s=%s" % x for x in jar.items()), "User-Agent": "Mozilla/5.0"})
+        for v in h.headers.get_all("Set-Cookie") or []: k, _, w = v.split(";")[0].partition("="); jar[k] = w
+        if s in (301, 302, 303, 307) and h.getheader("Location"): u = urllib.parse.urljoin("http://%s.test%s" % (app, u), h.getheader("Location")); u = urllib.parse.urlparse(u)._replace(scheme="", netloc="").geturl()
+        else: break
+    text = re.sub(r"\s+", " ", re.sub("(?s)<(script|style).*?</\\1>|<[^>]+>", " ", b)); want = {"nextcloud": "Nextcloud", "freshrss": "FreshRSS|Place", "opencart": "Store|OpenCart", "grav": "Grav", "matomo": "Matomo", "piwigo": "Piwigo", "mybb": "MyBB", "osticket": "osTicket"}.get(app, "Place"); ok(app + " answers (%s)" % u[:50], s == 200 and re.search(want, b) and "Fatal error" not in b, (s, text[:400]))
+    if app == "wordpress":
+        q = urllib.parse.urlencode({"log": "tomadmin", "pwd": "App-Passw0rd-12!", "testcookie": "1"}); s, b, _ = site("wordpress.test", base + "wp-login.php", method="POST", body=q, headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": "wordpress_test_cookie=WP%20Cookie%20check"}); ok("WordPress sign-in", s == 302, s); ok("WordPress pretty links", site("wordpress.test", base + "hello-world/")[0] == 200); ok("wp-config private", oct(os.stat("/home/%s/public_html/%swp-config.php" % (n, base[1:])).st_mode & 0o777) == "0o600"); p.do("software.wp_reset", dir=I["dir"], username="tomadmin", password="Wp-Passw0rd-99"); ok("refuses non-empty folder", "not empty" in p("software.install", app="matomo", domain_id=d, path=path).get("error", ""))
+    if I["setup"]: p.do("software.publish", id=I["id"]); ok(app + " unlocks", site(app + ".test", base)[0] != 401)
+    p.do("software.remove", id=I["id"]); ok(app + " removes cleanly", p.do("db.list")["databases"] == [] and p.do("software.list")["installed"] == [] and (path or "This site is ready" in site(app + ".test")[1]) and not [x for x in os.listdir("/home/" + n) if "data-" in x or "nextcloud-" in x]); ad.do("accounts.delete", id=p.id, confirm=n)
+
+
+for _i, _a in enumerate("wordpress joomla drupal backdrop grav phpbb flarum mybb mediawiki dokuwiki opencart moodle nextcloud piwigo matomo osticket freshrss".split()): globals()["t_app_" + _a] = lambda ad, a=_a, i=_i: install_app(ad, a, i, "blog" if a == "wordpress" else "")
+
+
+
+def t_letsencrypt(ad):
+    """The whole certificate flow against Pebble, the test CA published by Let's Encrypt."""
+    if not os.path.exists("/root/dl/pebble-linux-amd64"): sh("mkdir -p /root/dl && cd /root/dl && curl -fsSL https://github.com/letsencrypt/pebble/releases/latest/download/pebble-linux-amd64.tar.gz | tar xz")
+    sh("cd /root/dl && openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout pk.pem -out pc.pem && cp pc.pem /usr/local/share/ca-certificates/pebble-test.crt && update-ca-certificates; chmod +x pebble-linux-amd64/linux/amd64/pebble")
+    json.dump({"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000", "certificate": "/root/dl/pc.pem", "privateKey": "/root/dl/pk.pem", "httpPort": 80, "tlsPort": 443, "ocspResponderURL": ""}}, open("/root/dl/p.json", "w"))
+    peb = subprocess.Popen(["/root/dl/pebble-linux-amd64/linux/amd64/pebble", "-config", "/root/dl/p.json", "-dnsserver", IP + ":53"], stdout=open("/root/dl/log", "w"), stderr=subprocess.STDOUT, env={**os.environ, "PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "0"}); time.sleep(1.5)
+    def served(h):
+        x = CTX.wrap_socket(socket.create_connection(("127.0.0.1", 443)), server_hostname=h); d = ssl.DER_cert_to_PEM_cert(x.getpeercert(True)); x.close(); return subprocess.run(["openssl", "x509", "-noout", "-issuer", "-ext", "subjectAltName"], input=d, capture_output=True, text=True).stdout
+    try:
+        p = account(ad, "tssl", "ssl.test"); d = p.main; ad.do("admin.settings_save", le_agree="0"); r = p.job("ssl.issue", id=d); ok("terms must be accepted first", r["status"] == "failed" and "terms" in r["log"], r["log"])
+        ad.do("admin.settings_save", le_agree="1", acme_server="https://localhost:14000/dir", resolver=IP); c = p.do("ssl.check", id=d); ok("readiness check", all(n["ok"] for n in c["names"]) and len(c["names"]) == 2, c); I = p.job("software.install", app="wordpress", domain_id=d, title="S", admin_user="tomadmin", admin_password="App-Passw0rd-12!", admin_email="tom@example.com")
+        r = p.job("ssl.issue", id=d, redirect=True); ok("certificate issued", r["status"] == "done", r["log"][-900:]); x = served("ssl.test"); ok("served to visitors, with www", "Pebble" in x and "DNS:ssl.test" in x and "DNS:www.ssl.test" in x, x); s, b, h = site("ssl.test"); ok("HTTPS redirect on", s == 301 and h.getheader("Location").startswith("https://")); s, b, _ = site("ssl.test", tls=True); ok("WordPress moved to https", s == 200 and "https://ssl.test/wp-" in b and "http://ssl.test/wp-" not in b, (s, b[:200]))
+        n = p.do("domains.add", type="sub", name="shop", parent=d)["id"]; al = p.do("domains.add", type="alias", name="ssl-alias.test", parent=d); far = p.do("domains.add", type="addon", name="elsewhere.test")["id"]; z = [x for x in p.do("dns.list", domain_id=far)["records"] if x["name"] == "@" and x["type"] == "A"][0]; p.do("dns.save", domain_id=far, id=z["id"], name="@", type="A", value="203.0.113.9")
+        r = p.job("ssl.issue_all"); ok("secure all sites", r["status"] == "done" and "2 secured, 1 waiting for DNS, 0 failed" in r["log"], r["log"][-1200:]); ok("subdomain secured", "Pebble" in served("shop.ssl.test")); ok("new alias added to certificate", "ssl-alias.test" in served("ssl.test"), served("ssl.test")); ok("site hosted elsewhere left alone", "Pebble" not in served("elsewhere.test"))
+        before = served("ssl.test") + sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout; r = sh("certbot renew --cert-name ssl.test --force-renewal --no-random-sleep-on-renew"); ok("renewal", r.returncode == 0 and sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout not in before, r.stderr[-500:]); ok("renewed certificate is live", sh("echo | openssl s_client -connect 127.0.0.1:443 -servername ssl.test 2>/dev/null | openssl x509 -noout -serial").stdout == sh("openssl x509 -noout -serial -in /etc/letsencrypt/live/ssl.test/fullchain.pem").stdout); ok("renewal timer active", sh("systemctl is-active certbot.timer").stdout.strip() == "active")
+        # automatic issue: a new account is picked up by the hourly pass, which also runs when the agent starts
+        a = account(ad, "tsslauto", "auto-ssl.test"); q = account(ad, "tsslns", "panel.test"); q.do("dns.save", domain_id=q.main, name="server", type="A", value=IP); sh("systemctl restart freepanel-agent"); got = ""
+        for _ in range(60):
+            time.sleep(1)
+            try:
+                got = served("auto-ssl.test"); pc = sh("echo | openssl s_client -connect 127.0.0.1:2087 2>/dev/null | openssl x509 -noout -issuer").stdout; im = sh("echo | openssl s_client -connect 127.0.0.1:993 2>/dev/null | openssl x509 -noout -issuer").stdout
+                if "Pebble" in got and "Pebble" in pc and "Pebble" in im: break
+            except OSError: pass
+        ok("new account secured automatically", "Pebble" in got, got); ok("panel certificate automatic", "Pebble" in pc, pc); ok("mail certificate automatic", "Pebble" in im, im)
+    finally:
+        peb.terminate(); sh("freepanel call admin.settings_save acme_server='' resolver='' le_agree=0"); sh("rm -rf /etc/letsencrypt/live/server.panel.test /etc/letsencrypt/archive/server.panel.test /etc/letsencrypt/renewal/server.panel.test.conf /usr/local/share/ca-certificates/pebble-test.crt; update-ca-certificates")
+
+
+def t_admin(ad):
+    s = ad.do("admin.status"); bad = [x["name"] for x in s["services"] if x["state"] != "active"]; ok("all services running", not bad, bad); ok("status numbers", s["mem_total"] > 0 and s["disk_total"] > 0); ok("processes", len(ad.do("admin.processes")) > 10); ad.do("admin.service", name="cron", action="restart"); ok("restart a service", True); ok("unknown service refused", "error" in ad("admin.service", name="sshd; id", action="restart")); ok("service log", ad.do("admin.service_log", name="freepanel-agent")["log"])
+    ok("updates list", isinstance(ad.do("admin.updates")["packages"], list)); ok("database overview", ad.do("admin.mysql")["sizes"]); ok("mail queue", isinstance(ad.do("admin.mailq"), list)); st = ad.do("admin.settings"); ok("settings", st["hostname"] == "server.panel.test" and st["cert"]["expires"]); ad.do("admin.settings_save", brand="My Hosting"); ok("branding", ad.do("me.info")["brand"] == "My Hosting"); ad.do("admin.settings_save", brand="FreePanel"); ok("bad setting refused", "error" in ad("admin.settings_save", hostname="bad host")); ok("fail2ban jails", {"freepanel", "sshd", "dovecot", "postfix-sasl", "pure-ftpd"} <= {j["name"] for j in ad.do("admin.firewall")["jails"]}, ad.do("admin.firewall")["jails"])
+    ad("admins.delete", id=next((a["id"] for a in ad.do("admins.list") if a["username"] == "second"), 0)); ad.do("admins.save", username="second", password="Second-Adm1n-pw", email="b@example.com"); x = Panel(2087); ok("second administrator", "result" in x("login", username="second", password="Second-Adm1n-pw")); ad.do("admins.delete", id=[a["id"] for a in ad.do("admins.list") if a["username"] == "second"][0]); ok("deleted administrator locked out", x("me.info").get("code") == 401)
+    pk = ad.do("packages.list"); L = pk["packages"][0]["limits"]; ad("packages.delete", id=next((p["id"] for p in pk["packages"] if p["name"] == "Tiny"), 0)); ad.do("packages.save", name="Tiny", limits=L); ok("package saved", any(p["name"] == "Tiny" for p in ad.do("packages.list")["packages"])); ad.do("admin.rebuild"); ok("rebuild everything", True); r = sh("freepanel status"); ok("command line", r.returncode == 0, r.stdout + r.stderr)
+
+
+ALL = {k[2:]: v for k, v in globals().items() if k.startswith("t_")}
+if __name__ == "__main__":
+    for n in sys.argv[1:] or ALL:
+        print("[%s]" % n, flush=True); t = time.time()
+        try: ALL[n](admin())
+        except Exception: RES.append(False); print("  FAIL  section stopped early"); traceback.print_exc(file=sys.stdout)
+        print("  (%.0fs)" % (time.time() - t))
+    print("%d passed, %d failed" % (sum(RES), len(RES) - sum(RES))); sys.exit(not all(RES))
