@@ -259,7 +259,7 @@ def save_settings(ctx, rclone_conf=None, **v):
     new = {k: setting(k) for k in SETTINGS}; diff = {k for k in SETTINGS if old[k] != new[k]}
     if "ip" in diff: ex("UPDATE dns SET value=? WHERE type='A' AND value=?", new["ip"], old["ip"]); ex("UPDATE dns SET value=replace(value,'ip4:'||?,'ip4:'||?) WHERE type='TXT' AND value LIKE 'v=spf1%'", old["ip"], new["ip"])
     if diff & {"ip", "ns1", "ns2"}: ctx.touch("dns")
-    if diff & {"admin_email"}: ctx.touch("mail")
+    if diff & {"admin_email", "ip6"}: ctx.touch("mail")
     if "hostname" in diff:
         def host():
             h = new["hostname"]; run(["hostnamectl", "set-hostname", h], check=False); run(["postconf", "-e", "myhostname=" + h]); write_if_changed("/etc/mailname", h + "\n")

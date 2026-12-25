@@ -234,6 +234,9 @@ def t_mail(ad):
     if tok:
         c.request("POST", "/webmail/?_task=login", urllib.parse.urlencode(dict(_task="login", _action="login", _token=tok[1], _user="amy@mail1.test", _pass="Mail-Passw0rd-1")), {"Host": "server.panel.test", "Cookie": ck, "Content-Type": "application/x-www-form-urlencoded"}); r = c.getresponse(); r.read(); ok("webmail sign-in", r.status == 302 and "_task=mail" in (r.getheader("Location") or ""), (r.status, r.getheader("Location")))
     r = p.do("mail.deliverability", domain_id=d); ok("deliverability report", len(r) == 5)
+    via = lambda: {l.split("=")[1].strip() for l in sh("postconf -P smtp/unix/inet_protocols relay/unix/inet_protocols").stdout.splitlines()}
+    ok("mail leaves over IPv4 only", via() == {"ipv4"}, via()); ad.do("admin.settings_save", ip6="2001:db8::5"); ok("IPv6 allowed once an address is set", via() == {"all"}, via())
+    ad.do("admin.settings_save", ip6=""); ok("back to IPv4 only", via() == {"ipv4"}, via())
 
 
 def t_data(ad):

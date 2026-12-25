@@ -91,6 +91,10 @@ def sync_mail():
         if write_if_changed(SIEVE + "/" + n, c):
             run(["sievec", SIEVE + "/" + n])
             os.chmod(SIEVE + "/" + n[:-6] + ".svbin", 0o644)
+    # Large providers reject IPv6 mail without reverse DNS and SPF, so send over IPv4 until an IPv6 address is set up
+    proto = "all" if setting("ip6") else "ipv4"
+    for s in ("smtp/unix/inet_protocols", "relay/unix/inet_protocols"):
+        if run(["postconf", "-P", s], check=False).stdout.strip() != s + " = " + proto: run(["postconf", "-P", s + "=" + proto]); ch = True
     if ch:
         run(["postfix", "reload"], check=False)
 
