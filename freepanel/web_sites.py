@@ -182,6 +182,7 @@ def vhost_conf(user, d):
         if app:
             body += ["    ProxyPreserveHost On", "    ProxyPass /.well-known/acme-challenge/ !",
                      "    ProxyPass / http://127.0.0.1:%d/ upgrade=websocket" % app["port"], "    ProxyPassReverse / http://127.0.0.1:%d/" % app["port"]]
+    if s.get("staging"): body.append('    Header always set X-Robots-Tag "noindex, nofollow"')
     plain = list(body)
     if s.get("https_redirect") and not user["suspended"]:
         plain = ["    DocumentRoot /var/www/freepanel-default", "    RewriteEngine On"] + webmail + ["    RewriteCond %{REQUEST_URI} !^/\\.well-known/acme-challenge/", "    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]"]

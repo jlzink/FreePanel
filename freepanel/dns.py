@@ -1,5 +1,5 @@
 """Authoritative DNS zones served by BIND."""
-import ipaddress, re, time
+import ipaddress, json, re, time
 from .core import *
 
 ZDIR = "/var/lib/bind/freepanel"
@@ -73,6 +73,10 @@ def sync_dns():
             old = open(path).read()
             m = re.search(r"SOA \S+ \S+ \( (\d+)", old)
             serial = int(m.group(1)) if m else 0
+        signed = json.loads(d["settings"] or "{}").get("dnssec")
+        if not old or not signed:      # journals left from an earlier, signed copy would stop BIND from loading the zone
+            for x in (".jnl", ".jbk", ".signed", ".signed.jnl"):
+                if os.path.exists(path + x): os.unlink(path + x); changed = True
         if zone_text(d, serial) != old:
             text = zone_text(d, max(int(time.time()), serial + 1))
             tmp = STATE + "/check.zone"
@@ -82,10 +86,12 @@ def sync_dns():
                 msg = [l for l in p.stdout.splitlines() if "loaded serial" not in l and l != "OK"]
                 raise PanelError("Those DNS records are not valid: " + "; ".join(msg).replace(tmp + ":", "line ")[:500])
             changed |= write_if_changed(path, text, 0o644, uid, gid)
-        extra = ' dnssec-policy default; inline-signing yes; key-directory "%s/keys";' % ZDIR if json.loads(d["settings"] or "{}").get("dnssec") else ""
+        extra = ' dnssec-policy default; inline-signing yes; key-directory "%s/keys";' % ZDIR if signed else ""
         conf.append('zone "%s" { type primary; file "%s";%s };' % (d["name"], path, extra))
     prune(ZDIR, keep, "", ".zone")
     changed |= write_if_changed("/etc/bind/freepanel.conf", "\n".join(conf) + "\n")
+    from . import cloudflare
+    cloudflare.poke()
     if changed:
         run(["named-checkconf"])
         if run(["rndc", "reload"], check=False).returncode:
@@ -135,7 +141,7 @@ def dns_list(ctx, domain_id):
         for k in glob.glob("%s/keys/K%s.+*.key" % (ZDIR, d["name"])):
             if re.search(r"DNSKEY\s+257", open(k).read()):
                 ds = run(["dnssec-dsfromkey", "-2", k], check=False).stdout.strip()
-    return {"records": q("SELECT * FROM dns WHERE domain_id=? ORDER BY name!='@', name, type", d["id"]), "ns": [setting("ns1"), setting("ns2")], "dnssec": bool(d["settings"].get("dnssec")), "ds": ds}
+    return {"records": q("SELECT * FROM dns WHERE domain_id=? ORDER BY name!='@', name, type", d["id"]), "ns": [setting("ns1"), setting("ns2")], "dnssec": bool(d["settings"].get("dnssec")), "ds": ds, "cloudflare": (json.loads(setting("cf_state") or "null") or {"domains": {}})["domains"].get(d["name"]) if setting("cf_token") and setting("cf_dns", "1") == "1" else None}
 
 
 @api("dns.save", write=True)

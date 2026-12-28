@@ -35,7 +35,7 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Mailboxes, forwarders, autoresponders, filters, distribution lists, spam filtering, delivery tracking, webmail
 - MariaDB and PostgreSQL databases, phpMyAdmin with single sign-on
 - DNS zone editor with DNSSEC
-- Backups and restores, visitor statistics, logs, IP blocking, hotlink protection, ModSecurity
+- Backups and restores that store only what changed, with folders you can leave out; visitor statistics, logs, IP blocking, hotlink protection, ModSecurity
 - Node.js and Python applications
 - Two-factor sign-in and API tokens
 
@@ -44,6 +44,11 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Accounts, packages, limits, suspension, resellers, signing in as an account
 - Services, updates, PHP versions, firewall, blocked addresses, mail queue, processes, logs
 - Scheduled and off-site backups, branding, server settings
+- Accounts moved in from full cPanel backups: files, email, databases, domains, DNS and scheduled tasks
+- Staging copies of a site and its database, pushed back to the live site when ready
+- Nightly malware scan with quarantine, light enough for small servers
+- Cloudflare: DNS kept up to date for domains hosted there, and new domains registered from the panel
+- Alerts by email or phone for low disk space, stopped services, failed backups, expiring certificates and stuck mail, plus a heartbeat for an outside monitor
 - Optional mail relay (smart host) for servers whose provider blocks port 25
 
 **Applications installer**
@@ -81,7 +86,7 @@ freepanel call NAME k=v   # run one
 
 ## Not included
 
-Compared with cPanel, there is no Web Disk (WebDAV), calendar and contacts server, Mailman-style mailing lists, BoxTrapper, sender rewriting (SRS) for forwarded mail, cPanel backup import, or way to change an account's main domain. Disk limits are checked by the panel, and enforced by the system only when the filesystem has user quotas turned on.
+Compared with cPanel, there is no Web Disk (WebDAV), calendar and contacts server, Mailman-style mailing lists, BoxTrapper, sender rewriting (SRS) for forwarded mail, or way to change an account's main domain. Disk limits are checked by the panel, and enforced by the system only when the filesystem has user quotas turned on.
 
 ## Development
 

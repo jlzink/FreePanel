@@ -103,7 +103,7 @@ apt_ install --no-install-recommends \
   postfix libsasl2-modules dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve dovecot-managesieved rspamd pure-ftpd \
   roundcube-core roundcube-sqlite3 roundcube-plugins phpmyadmin \
   certbot openssl fail2ban python3-systemd ufw cron logrotate quota tzdata hostname \
-  git curl rsync unzip zip bzip2 xz-utils rclone composer goaccess qrencode node-xterm nodejs npm python3-venv \
+  git curl rsync unzip zip bzip2 xz-utils rclone restic composer goaccess qrencode node-xterm nodejs npm python3-venv \
   python3 gunicorn openssh-server openssh-client sudo ca-certificates procps psmisc util-linux
 PHPV=$(ls -d /etc/php/*/fpm | cut -d/ -f4 | sort -V | tail -1)
 chmod 755 /run/php 2>/dev/null || true
@@ -238,13 +238,14 @@ step "Configuring email"
 [ -f /etc/postfix/main.cf ] || printf 'compatibility_level = 3.6\n' >/etc/postfix/main.cf
 echo "$HOST" >/etc/mailname
 postconf -e "myhostname = $HOST" 'myorigin = $myhostname' 'mydestination = $myhostname, localhost' 'mynetworks = 127.0.0.0/8 [::1]/128' 'inet_interfaces = all' 'inet_protocols = all' \
-  'alias_maps = texthash:/etc/aliases' 'alias_database =' 'recipient_delimiter = +' 'message_size_limit = 52428800' 'mailbox_size_limit = 0' 'virtual_mailbox_limit = 0' 'biff = no' 'smtpd_banner = $myhostname ESMTP' 'disable_vrfy_command = yes' \
+  'alias_maps = hash:/etc/aliases' 'alias_database = hash:/etc/aliases' 'recipient_delimiter = +' 'message_size_limit = 52428800' 'mailbox_size_limit = 0' 'virtual_mailbox_limit = 0' 'biff = no' 'smtpd_banner = $myhostname ESMTP' 'disable_vrfy_command = yes' \
   'virtual_mailbox_domains = texthash:/etc/postfix/freepanel/domains' 'virtual_mailbox_maps = texthash:/etc/postfix/freepanel/mailboxes' 'virtual_alias_maps = texthash:/etc/postfix/freepanel/aliases' 'virtual_transport = lmtp:unix:private/dovecot-lmtp' \
   'smtpd_tls_cert_file = /etc/freepanel/ssl/server.crt' 'smtpd_tls_key_file = /etc/freepanel/ssl/server.key' 'smtpd_tls_security_level = may' 'smtp_tls_CApath = /etc/ssl/certs' 'smtpd_tls_mandatory_protocols = >=TLSv1.2' 'smtpd_tls_auth_only = yes' \
   'smtpd_sasl_type = dovecot' 'smtpd_sasl_path = private/auth' 'smtpd_sasl_auth_enable = no' 'smtpd_helo_required = yes' \
   'smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination' 'smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, reject_non_fqdn_recipient' 'smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, reject_unknown_sender_domain' \
   'smtpd_sender_login_maps = texthash:/etc/postfix/freepanel/aliases' 'smtpd_milters = inet:127.0.0.1:11332' 'non_smtpd_milters = inet:127.0.0.1:11332' 'milter_default_action = accept' 'milter_protocol = 6' 'smtpd_policy_service_default_action = DUNNO'
 [ -f /etc/aliases ] || printf 'postmaster: root\n' >/etc/aliases
+newaliases >>"$LOG" 2>&1
 postconf -e 'freepanel_send_limit = check_policy_service unix:private/freepanel-policy'
 SUB='-o smtpd_sasl_auth_enable=yes -o smtpd_client_restrictions=permit_sasl_authenticated,reject -o smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject -o smtpd_relay_restrictions=permit_sasl_authenticated,reject -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject -o smtpd_end_of_data_restrictions=$freepanel_send_limit'
 postconf -M "submission/inet=submission inet n - y - - smtpd -o syslog_name=postfix/submission -o smtpd_tls_security_level=encrypt $SUB"

@@ -121,6 +121,11 @@ CREATE TABLE IF NOT EXISTS repos(id INTEGER PRIMARY KEY, user_id INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS ipblocks(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, ip TEXT, UNIQUE(user_id, ip));
 CREATE TABLE IF NOT EXISTS traffic(domain_id INTEGER REFERENCES domains(id) ON DELETE CASCADE, day TEXT, bytes INTEGER, hits INTEGER, PRIMARY KEY(domain_id, day));
 CREATE TABLE IF NOT EXISTS logpos(path TEXT PRIMARY KEY, inode INTEGER, pos INTEGER);
+CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, key TEXT, level INTEGER, title TEXT, detail TEXT, started INTEGER, told INTEGER, ended INTEGER);
+CREATE TABLE IF NOT EXISTS alert_out(id INTEGER PRIMARY KEY, channel TEXT, level INTEGER, title TEXT, body TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS stagings(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, domain_id INTEGER UNIQUE NOT NULL REFERENCES domains(id) ON DELETE CASCADE, staging_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE, top TEXT, dbs TEXT, www INTEGER, created INTEGER, pushed INTEGER, ready INTEGER);
+CREATE TABLE IF NOT EXISTS threats(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, path TEXT, level INTEGER, what TEXT, sha TEXT, state TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS scans(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, ts INTEGER, files INTEGER);
 CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, user_id INTEGER, username TEXT, file TEXT, size INTEGER, ts INTEGER, kind TEXT);
 """
 
@@ -149,6 +154,8 @@ def init_db():
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     os.close(os.open(DB_PATH, os.O_CREAT | os.O_RDWR, 0o600))
     db().executescript(SCHEMA)
+    for t, c in (("backups", "added INTEGER"), ("backups", "parts TEXT")):     # columns newer than the first release
+        if c.split()[0] not in {r["name"] for r in q("SELECT name FROM pragma_table_info(?)", t)}: ex("ALTER TABLE %s ADD COLUMN %s" % (t, c))
 
 
 def q(sql, *a):
@@ -245,7 +252,7 @@ ROLES = {"user": 0, "reseller": 1, "admin": 2}
 
 
 def log_audit(ctx, action, args, ok=True):
-    hidden = ("password", "current", "code", "key", "cert", "chain", "content", "token", "env", "rclone_conf", "secret", "relay_password")
+    hidden = ("password", "current", "code", "key", "cert", "chain", "content", "token", "env", "rclone_conf", "secret", "relay_password", "alert_phone", "alert_ping")
     d = {k: ("***" if k in hidden else v) for k, v in (args or {}).items()}
     ex("INSERT INTO audit(ts,actor,account,action,detail,ip,ok) VALUES(?,?,?,?,?,?,?)", int(time.time()),
        "root (cli)" if ctx.root else (ctx.actor or {}).get("username", "-"), (ctx.user or {}).get("username", "-"),

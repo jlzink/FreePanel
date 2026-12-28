@@ -67,6 +67,14 @@ def sync_relay():
     return ch
 
 
+def sync_generic():
+    """Send root's mail from the alerts address, since relays and large providers refuse senders they can't verify. Returns True on a change."""
+    f, frm = PF + "/generic", setting("alert_from"); val = "texthash:" + f if frm else ""
+    ch = write_if_changed(f, "root@%s %s\n" % (setting("hostname"), frm)) if frm else False
+    if run(["postconf", "-h", "smtp_generic_maps"]).stdout.strip() != val: run(["postconf", "-e", "smtp_generic_maps = " + val]); ch = True
+    return ch
+
+
 def sync_sni():
     """Let mail programs use mail.domain or the domain itself with that domain's own certificate. Returns True when Postfix must reload."""
     from . import web_sites
@@ -119,6 +127,8 @@ def sync_mail():
                 aliases[r + "@" + n] = [setting("admin_email")]
         if s.get("catchall"):
             aliases["@" + n] = [s["catchall"]]
+    if setting("admin_email"):     # the server's own addresses, such as root's mail from scheduled jobs
+        for r in ("root", "postmaster", "abuse"): aliases[r] = [setting("admin_email")]
     a = [k + " " + ", ".join(dict.fromkeys(v)) for k, v in sorted(aliases.items())]
     ch = False
     for f, L in (("domains", doms), ("mailboxes", boxes), ("aliases", a)):
@@ -134,6 +144,7 @@ def sync_mail():
     for s in ("smtp/unix/inet_protocols", "relay/unix/inet_protocols"):
         if run(["postconf", "-P", s], check=False).stdout.strip() != s + " = " + proto: run(["postconf", "-P", s + "=" + proto]); ch = True
     ch |= sync_relay()
+    ch |= sync_generic()
     ch |= sync_sni()
     if ch:
         run(["postfix", "reload"], check=False)

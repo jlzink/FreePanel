@@ -6,6 +6,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"); SOCK 
 XTERM = "/usr/share/nodejs/xterm"
 CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 BASE = [("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Strict-Transport-Security", "max-age=31536000")]
+UPLOADS = ("files.upload", "admin.cpanel_upload")
 MAXJSON = 16 << 20
 ST = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found", 413: "413 Payload Too Large", 429: "429 Too Many Requests", 500: "500 Internal Server Error", 502: "502 Bad Gateway"}
 
@@ -34,7 +35,7 @@ def app(env, start):
     if method == "POST":
         # A custom header cannot be sent cross-site without CORS approval, which this server never gives
         if env.get("HTTP_X_FREEPANEL") != "1" and "bearer" not in req: return send(403, {"error": "Missing request header"})
-        if path == "/api/files.upload": req["args"] = {k: v[0] for k, v in parse_qs(env.get("QUERY_STRING", "")).items()}; req["length"] = n; body = n
+        if path[5:] in UPLOADS: req["args"] = {k: v[0] for k, v in parse_qs(env.get("QUERY_STRING", "")).items()}; req["length"] = n; body = n
         else:
             if n > MAXJSON: return send(413, {"error": "That request is too large"})
             try: req["args"] = json.loads(inp.read(n) or b"{}")
@@ -54,7 +55,7 @@ def app(env, start):
             b = inp.read(min(body, 1 << 18))
             if not b: break
             s.sendall(b); body -= len(b)
-        if req["call"] == "files.upload": s.shutdown(socket.SHUT_WR)
+        if req["call"] in UPLOADS: s.shutdown(socket.SHUT_WR)
     except OSError:
         while body:                      # let the browser finish sending so it can read the error
             b = inp.read(min(body, 1 << 18))

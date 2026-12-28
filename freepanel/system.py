@@ -1,5 +1,5 @@
 """Server Manager: status, services, firewall, updates, settings; plus traffic accounting, statistics and the scheduler."""
-import json, os, re, shutil, socket, threading, time, traceback
+import glob, json, os, re, shutil, socket, threading, time, traceback
 from .core import *
 from . import web_sites, mail
 
@@ -19,20 +19,29 @@ def cpu_percent():
     return round(_cpu[1], 1)
 
 
-@api("admin.status", role="admin")
-def admin_status(ctx):
-    mem = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in open("/proc/meminfo")}; disk = shutil.disk_usage("/home")
+def starts_at_boot(name, state):
+    """Whether a service is meant to be running. Pure-FTPd still has an old-style start script, which systemd calls "generated"."""
+    return bool(glob.glob("/etc/rc[2-5].d/S??" + name)) if state == "generated" else state in ("enabled", "enabled-runtime", "static", "alias")
+
+
+def service_states():
     out = []
-    p = run(["systemctl", "show", "-p", "Id,LoadState,ActiveState,MainPID,MemoryCurrent"] + [n + ".service" for n, _ in services()], check=False).stdout.strip().split("\n\n")
+    p = run(["systemctl", "show", "-p", "Id,LoadState,ActiveState,UnitFileState,MemoryCurrent"] + [n + ".service" for n, _ in services()], check=False).stdout.strip().split("\n\n")
     for (n, label), b in zip(services(), p):
         d = dict(l.split("=", 1) for l in b.splitlines() if "=" in l)
         if n == "ssh" and d.get("ActiveState") == "inactive":   # Ubuntu can start SSH on the first connection
             d["ActiveState"] = run(["systemctl", "is-active", "ssh.socket"], check=False).stdout.strip() or "inactive"
         if d.get("ActiveState") == "reloading": d["ActiveState"] = "active"   # still running
-        if d.get("LoadState") == "loaded": out.append({"name": n, "label": label, "state": d.get("ActiveState"), "mem": int(d["MemoryCurrent"]) if d.get("MemoryCurrent", "").isdigit() and len(d["MemoryCurrent"]) < 16 else None})
+        if d.get("LoadState") == "loaded": out.append({"name": n, "label": label, "state": d.get("ActiveState"), "enabled": starts_at_boot(n, d.get("UnitFileState")), "mem": int(d["MemoryCurrent"]) if d.get("MemoryCurrent", "").isdigit() and len(d["MemoryCurrent"]) < 16 else None})
+    return out
+
+
+@api("admin.status", role="admin")
+def admin_status(ctx):
+    mem = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in open("/proc/meminfo")}; disk = shutil.disk_usage("/home")
     osr = dict(l.strip().split("=", 1) for l in open("/etc/os-release") if "=" in l)
     return {"cpu": cpu_percent(), "cores": os.cpu_count(), "load": os.getloadavg(), "mem_total": mem["MemTotal"], "mem_used": mem["MemTotal"] - mem["MemAvailable"], "swap_total": mem["SwapTotal"], "swap_used": mem["SwapTotal"] - mem["SwapFree"],
-            "disk_total": disk.total, "disk_used": disk.used, "uptime": int(float(open("/proc/uptime").read().split()[0])), "os": osr.get("PRETTY_NAME", "").strip('"'), "kernel": os.uname().release, "services": out,
+            "disk_total": disk.total, "disk_used": disk.used, "uptime": int(float(open("/proc/uptime").read().split()[0])), "os": osr.get("PRETTY_NAME", "").strip('"'), "kernel": os.uname().release, "services": service_states(),
             "accounts": q1("SELECT count(*) n FROM users WHERE uid IS NOT NULL")["n"], "suspended": q1("SELECT count(*) n FROM users WHERE uid IS NOT NULL AND suspended=1")["n"], "domains": q1("SELECT count(*) n FROM domains")["n"], "mailboxes": q1("SELECT count(*) n FROM mailboxes")["n"],
             "traffic": q("SELECT day, sum(bytes) bytes, sum(hits) hits FROM traffic WHERE day>=date('now','-30 days') GROUP BY day ORDER BY day"), "reboot": os.path.exists("/var/run/reboot-required")}
 
@@ -260,7 +269,7 @@ def save_settings(ctx, rclone_conf=None, **v):
     new = {k: setting(k) for k in SETTINGS}; diff = {k for k in SETTINGS if old[k] != new[k]}
     if "ip" in diff: ex("UPDATE dns SET value=? WHERE type='A' AND value=?", new["ip"], old["ip"]); ex("UPDATE dns SET value=replace(value,'ip4:'||?,'ip4:'||?) WHERE type='TXT' AND value LIKE 'v=spf1%'", old["ip"], new["ip"])
     if diff & {"ip", "ns1", "ns2"}: ctx.touch("dns")
-    if diff & {"admin_email", "ip6"}: ctx.touch("mail")
+    if diff & {"admin_email", "ip6", "hostname"}: ctx.touch("mail")
     if "hostname" in diff:
         def host():
             h = new["hostname"]; run(["hostnamectl", "set-hostname", h], check=False); run(["postconf", "-e", "myhostname=" + h]); write_if_changed("/etc/mailname", h + "\n")
@@ -437,6 +446,9 @@ def scheduler():
                 ex("DELETE FROM audit WHERE ts<?", now - 180 * 86400); ex("DELETE FROM jobs WHERE started<?", now - 30 * 86400); ex("DELETE FROM logins WHERE ts<?", now - 90 * 86400); ex("DELETE FROM traffic WHERE day<date('now','-400 days')")
             if setting("backup_on") == "1" and setting("last_backup") != day and hour == int(setting("backup_hour", "2")):
                 set_setting("last_backup", day); start_job(None, "Nightly backup", backup.nightly)
+            if setting("scan_on", "1") == "1" and setting("last_scan") != day and hour == (int(setting("backup_hour", "2")) + 1) % 24:
+                from . import scan
+                set_setting("last_scan", day); start_job(None, "Nightly malware scan", scan.scan_all)
         except Exception: traceback.print_exc()
         close_db(); time.sleep(30)
 

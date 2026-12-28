@@ -2,7 +2,7 @@
 the public web process merely forwards requests to it over a Unix socket."""
 import grp, inspect, json, os, pwd, socket, socketserver, struct, sys, threading, time, traceback
 from .core import *
-from . import accounts, apps, backup, data, dns, files, mail, software, system, web_sites  # noqa: F401 (registers API calls)
+from . import accounts, alerts, apps, backup, cloudflare, cpanel, data, dns, files, mail, scan, software, staging, system, web_sites  # noqa: F401 (registers API calls)
 
 WEB_UID = None
 
@@ -74,7 +74,7 @@ def main():
     if os.path.exists(SOCK): os.unlink(SOCK)
     old = os.umask(0o177); s = Server(SOCK, Handler); os.umask(old)
     os.chown(SOCK, 0, grp.getgrnam("freepanel").gr_gid); os.chmod(SOCK, 0o660)
-    mail.start_policy(); threading.Thread(target=system.scheduler, daemon=True).start()
+    mail.start_policy(); threading.Thread(target=system.scheduler, daemon=True).start(); threading.Thread(target=alerts.loop, daemon=True).start(); threading.Thread(target=cloudflare.loop, daemon=True).start()
     print("agent ready", flush=True); s.serve_forever()
 
 
