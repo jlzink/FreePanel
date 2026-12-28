@@ -39,7 +39,7 @@ def every(path, token=None, size=50):
         page += 1
 
 
-def on(): return bool(setting("cf_token")) and setting("cf_dns", "1") == "1"
+def on(): return not passive() and bool(setting("cf_token")) and setting("cf_dns", "1") == "1"
 
 
 def mark():
@@ -54,7 +54,8 @@ def absolute(v, dom): return dom if v == "@" else v.rstrip(".") if v.endswith(".
 def wanted(d):
     """The panel's records for one domain, as (name, type, content, priority, ttl)."""
     out = []
-    for r in q("SELECT * FROM dns WHERE domain_id=?", d["id"]):
+    from . import failover
+    for r in failover.addresses(q("SELECT * FROM dns WHERE domain_id=?", d["id"])):
         t, v, n = r["type"], r["value"], absolute(r["name"], d["name"])
         if t == "NS" and r["name"] == "@": continue           # Cloudflare's own nameservers serve the zone
         if t in ("CNAME", "MX", "NS"): v = absolute(v, d["name"])
@@ -89,13 +90,15 @@ def single(n, t, v):
 
 
 def plan(want, have, take):
-    """Compare the panel's records with Cloudflare's. Returns the changes to make, and which records were left alone."""
-    me = mark(); todo, kept, used = [], [], set()
+    """Compare the panel's records with Cloudflare's. Returns the changes to make, the records that
+    were left alone, and those that already match but were made by someone else, so later changes will not reach them."""
+    me = mark(); todo, kept, loose, used = [], [], [], set()
     same = lambda w, c: c["name"] == w[0] and c["type"] == w[1] and plain(w[1], c["content"]) == plain(w[1], w[2]) and (w[3] is None or (c.get("priority", (c.get("data") or {}).get("priority")) or 0) == (w[3] or 0))
     for w in want:
         c = next((c for c in have if c["id"] not in used and same(w, c)), None)
         if c:
             used.add(c["id"]); ours = c.get("comment") == me
+            if not ours and not take(w[0]): loose.append({"name": w[0], "type": w[1]})
             if (not ours and take(w[0])) or (ours and c["ttl"] not in (w[4], 1)): todo.append(("PATCH", c["id"], {"ttl": c["ttl"] if c["ttl"] == 1 else w[4], "comment": me}, w))
             continue
         k = single(*w[:3])
@@ -110,7 +113,7 @@ def plan(want, have, take):
         else: todo.append(("POST", "", payload(w), w))
     for c in have:
         if c.get("comment") == me and c["id"] not in used: todo.insert(0, ("DELETE", c["id"], None, (c["name"], c["type"])))
-    return todo, kept
+    return todo, kept, loose
 
 
 def update(take=""):
@@ -119,10 +122,12 @@ def update(take=""):
         with LOCK:      # wait for a change in progress to be saved
             doms = [(d["name"], wanted(d)) for d in q("SELECT * FROM domains WHERE type!='sub' ORDER BY name")]
         host = setting("hostname"); state = {}; seen = set(json.loads(setting("cf_zones", "[]"))); zones = {z["name"]: z["id"] for z in every("/zones")}; per = {}
-        if not any(r[0] == host and r[1] in ("A", "CNAME") for _, recs in doms for r in recs):     # the server's own name
-            doms.append((host, [(host, "A", setting("ip"), None, 3600)] + ([(host, "AAAA", setting("ip6"), None, 3600)] if setting("ip6") else [])))
+        from . import failover
+        two = failover.peer(); own = [(host, setting("ip"), setting("ip6"))] + ([(two["hostname"], two["ip"], two["ip6"])] if two else [])
+        for n, a4, a6 in own:     # the servers' own names
+            if not any(r[0] == n and r[1] in ("A", "CNAME") for _, recs in doms for r in recs): doms.append((n, [(n, "A", a4, None, 3600)] + ([(n, "AAAA", a6, None, 3600)] if a6 else [])))
         for name, recs in doms:
-            z = next((z for z in (name.split(".", i)[i] for i in range(name.count("."))) if z in zones), None); state[name] = {"zone": z, "kept": [], "error": ""}
+            z = next((z for z in (name.split(".", i)[i] for i in range(name.count("."))) if z in zones), None); state[name] = {"zone": z, "kept": [], "loose": [], "error": ""}
             if z: per.setdefault(z, []).append((name, recs))
         if take: need(state.get(take, {}).get("zone"), "That domain is not in your Cloudflare account")
         for z in sorted(set(per) | {n for n, i in zones.items() if i in seen}):
@@ -130,8 +135,9 @@ def update(take=""):
             try:
                 owner = lambda n: max((d for d, _ in mine if n == d or n.endswith("." + d)), key=len, default="")
                 want = list(dict.fromkeys(r for _, recs in mine for r in recs))
-                todo, kept = plan(want, every("/zones/%s/dns_records" % id, size=100), lambda n: bool(take) and owner(n) == take); seen.add(id); set_setting("cf_zones", json.dumps(sorted(seen)))
+                todo, kept, loose = plan(want, every("/zones/%s/dns_records" % id, size=100), lambda n: bool(take) and owner(n) == take); seen.add(id); set_setting("cf_zones", json.dumps(sorted(seen)))
                 for k in kept: state[owner(k["name"])]["kept"].append(k)
+                for k in loose: state[owner(k["name"])]["loose"].append(k)
                 for method, rid, body, w in todo:
                     try: cf(method, "/zones/%s/dns_records%s" % (id, "/" + rid if rid else ""), body)
                     except PanelError as e:
@@ -143,6 +149,13 @@ def update(take=""):
         set_setting("cf_state", json.dumps({"ts": int(time.time()), "domains": state, "error": ""}))
         bad = [s["error"] for s in state.values() if s["error"]]
         if bad: raise PanelError(bad[0])
+
+
+def stuck():
+    """Hosted domains whose address at Cloudflare is right today, but would not follow a move to another server."""
+    if not on(): return []
+    here = {d["name"] for d in q("SELECT name FROM domains")}
+    return sorted(n for n, s in json.loads(setting("cf_state") or "{}").get("domains", {}).items() if n in here and any(r["type"] in ("A", "AAAA") for r in s.get("loose", [])))
 
 
 def poke(): _wake.set()

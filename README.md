@@ -49,6 +49,7 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Nightly malware scan with quarantine, light enough for small servers
 - Cloudflare: DNS kept up to date for domains hosted there, and new domains registered from the panel
 - Alerts by email or phone for low disk space, stopped services, failed backups, expiring certificates and stuck mail, plus a heartbeat for an outside monitor
+- Optional standby server: a second server at another provider keeps a copy of everything and takes over by hand or by itself
 - Optional mail relay (smart host) for servers whose provider blocks port 25
 
 **Applications installer**
@@ -83,6 +84,17 @@ freepanel rebuild         # regenerate all service configuration
 freepanel calls           # list every API call
 freepanel call NAME k=v   # run one
 ```
+
+## Standby server
+
+Optional. Install FreePanel on a second, empty server, best at another provider, and pair the two under **Server Manager > Standby Server**. Both run the same version of FreePanel and reach each other over SSH and port 2087.
+
+- Files and settings are copied every 10 minutes, email every 2 minutes, and MariaDB changes as they happen.
+- You can switch by hand. To let the standby take over by itself, run the witness script on a third machine that is always on. It opens no ports. A server that can reach neither the other one nor the witness stops its own sites, so that both are never live at once.
+- When the failed server returns, it starts on hold. New rows, edits, emails and files it had not sent yet are brought in, and rows that were changed on both sides are listed for you to decide. Then it becomes the main server again.
+- DNS follows by itself with Cloudflare connected, or when the domains use the two servers as their nameservers. Otherwise you change it yourself.
+- PostgreSQL databases are copied whole, and changes since the last copy are not merged. MariaDB tables without a primary key are copied but not merged.
+- It does not replace backups: what is deleted on one server is soon deleted on the other.
 
 ## Not included
 

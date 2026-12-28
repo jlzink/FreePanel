@@ -2,7 +2,7 @@
 the public web process merely forwards requests to it over a Unix socket."""
 import grp, inspect, json, os, pwd, socket, socketserver, struct, sys, threading, time, traceback
 from .core import *
-from . import accounts, alerts, apps, backup, cloudflare, cpanel, data, dns, files, mail, migrate, scan, software, staging, system, web_sites  # noqa: F401 (registers API calls)
+from . import accounts, alerts, apps, backup, cloudflare, cpanel, data, dns, files, mail, migrate, scan, software, staging, system, web_sites, failover  # noqa: F401 (registers API calls)
 
 WEB_UID = None
 
@@ -27,6 +27,9 @@ def dispatch(req, root, rfile, wfile):
         else:
             # Management calls always act as the person signed in, and only on the management port
             need(ctx.portal == "admin" and ctx.actor["id"] == ctx.user["id"] and ROLES[ctx.user["role"]] >= ROLES[f["role"]], "You do not have permission to do that", 403)
+    if (f["write"] or f["audit"] or f["raw"]) and passive():
+        c = req["call"]; ok = c.startswith(("failover.", "login", "logout", "me.", "term.", "admin.")) and not c.startswith(("admin.cloudflare", "admin.migrate", "admin.relay", "admin.domain", "admin.scan", "admin.ssl", "admin.backup", "admin.alerts_save")) or c in ("files.download", "backup.download", "stats.rawlog", "stats.report")
+        need(ok, "This is the standby server, which only holds a copy. Make changes on the live server", 409)
     if f["raw"]:
         if f["audit"]: log_audit(ctx, req["call"], args)
         f["fn"](ctx, req, rfile, wfile)
@@ -75,6 +78,7 @@ def main():
     old = os.umask(0o177); s = Server(SOCK, Handler); os.umask(old)
     os.chown(SOCK, 0, grp.getgrnam("freepanel").gr_gid); os.chmod(SOCK, 0o660)
     mail.start_policy(); threading.Thread(target=system.scheduler, daemon=True).start(); threading.Thread(target=alerts.loop, daemon=True).start(); threading.Thread(target=cloudflare.loop, daemon=True).start()
+    for f in (failover.beat_loop, failover.work_loop): threading.Thread(target=f, daemon=True).start()
     print("agent ready", flush=True); s.serve_forever()
 
 

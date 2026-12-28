@@ -253,9 +253,9 @@ def save_settings(ctx, rclone_conf=None, **v):
     old = {k: setting(k) for k in SETTINGS}
     for k, x in v.items():
         need(k in SETTINGS, "Unknown setting"); x = str(x).strip()
-        if k == "hostname": x = v_domain(x, "Hostname"); need(not q1("SELECT 1 FROM domains WHERE name=?", x), "The hostname must differ from hosted domains; use a name such as server.example.com")
+        if k == "hostname": x = v_domain(x, "Hostname"); need(x == old["hostname"] or not setting("fo_role"), "End the pairing with the other server before changing the hostname"); need(not q1("SELECT 1 FROM domains WHERE name=?", x), "The hostname must differ from hosted domains; use a name such as server.example.com")
         elif k in ("ns1", "ns2"): x = v_domain(x, "Nameserver") if x or k == "ns1" else ""
-        elif k == "ip": x = v_ip(x, False); need(":" not in x, "Enter an IPv4 address")
+        elif k == "ip": x = v_ip(x, False); need(x == old["ip"] or not setting("fo_role"), "End the pairing with the other server before changing the address"); need(":" not in x, "Enter an IPv4 address")
         elif k in ("ip6", "resolver"): x = v_ip(x, False) if x else ""
         elif k == "admin_email": x = v_email(x) if x else ""
         elif k == "acme_server": x = v_url(x, "ACME server") if x else ""
@@ -434,6 +434,7 @@ def scheduler():
     last = {"traffic": 0, "disk": 0, "ssl": 0}
     while True:
         for name, every, fn in (("traffic", 300, account_traffic), ("disk", 1800, update_disk), ("ssl", 3600, web_sites.autossl)):
+            if passive(): break
             if time.time() - last[name] > every:
                 last[name] = time.time()
                 try: fn()
@@ -444,9 +445,9 @@ def scheduler():
                 set_setting("last_daily", day); now = int(time.time())
                 ex("DELETE FROM sessions WHERE seen<? OR created<?", now - 7200, now - 86400); ex("DELETE FROM login_failures WHERE ts<?", now - 86400)
                 ex("DELETE FROM audit WHERE ts<?", now - 180 * 86400); ex("DELETE FROM jobs WHERE started<?", now - 30 * 86400); ex("DELETE FROM logins WHERE ts<?", now - 90 * 86400); ex("DELETE FROM traffic WHERE day<date('now','-400 days')")
-            if setting("backup_on") == "1" and setting("last_backup") != day and hour == int(setting("backup_hour", "2")):
+            if not passive() and setting("backup_on") == "1" and setting("last_backup") != day and hour == int(setting("backup_hour", "2")):
                 set_setting("last_backup", day); start_job(None, "Nightly backup", backup.nightly)
-            if setting("scan_on", "1") == "1" and setting("last_scan") != day and hour == (int(setting("backup_hour", "2")) + 1) % 24:
+            if not passive() and setting("scan_on", "1") == "1" and setting("last_scan") != day and hour == (int(setting("backup_hour", "2")) + 1) % 24:
                 from . import scan
                 set_setting("last_scan", day); start_job(None, "Nightly malware scan", scan.scan_all)
         except Exception: traceback.print_exc()

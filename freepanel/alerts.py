@@ -45,6 +45,7 @@ def check_services():
     out = {}
     for s in system.service_states():
         n = s["name"]
+        if passive() and n in ("apache2", "postfix", "dovecot", "pure-ftpd", "cron"): continue      # a standby keeps these stopped
         if s["state"] == "active" or not s["enabled"]: _down.pop(n, None); continue
         _down[n] = _down.get(n, 0) + 1
         if _down[n] >= STRIKES or q1("SELECT 1 FROM alerts WHERE key=? AND ended IS NULL", "service:" + n):
@@ -53,6 +54,7 @@ def check_services():
 
 
 def check_backups():
+    if passive(): return {}
     j = q1("SELECT * FROM jobs WHERE title IN ('Nightly backup','Back up all accounts') AND status!='running' ORDER BY id DESC LIMIT 1")
     if j and j["status"] == "failed":
         why = [l for l in j["log"].splitlines() if l.startswith(("FAILED", "Error", "Unexpected", "Interrupted"))][-6:]
@@ -67,7 +69,7 @@ def check_certs():
     out, now, paths = {}, time.time(), {}
     host = setting("hostname")
     if os.path.exists("/etc/letsencrypt/live/%s/fullchain.pem" % host): paths["cert:" + host] = (host, SSL_DIR + "/server.crt", "le")
-    for d in q("SELECT d.* FROM domains d JOIN users u ON u.id=d.user_id WHERE d.type!='alias' AND u.suspended=0"):
+    for d in [] if passive() else q("SELECT d.* FROM domains d JOIN users u ON u.id=d.user_id WHERE d.type!='alias' AND u.suspended=0"):
         kind = json.loads(d["settings"] or "{}").get("ssl", "self")
         if kind in ("le", "custom"): paths["cert:" + d["name"]] = (d["name"], ("/etc/letsencrypt/live/%s/fullchain.pem" if kind == "le" else SSL_DIR + "/custom/%s.crt") % d["name"], kind)
     for k, (name, path, kind) in paths.items():
@@ -79,6 +81,7 @@ def check_certs():
 
 
 def check_mail():
+    if passive(): return {}
     p = run(["postqueue", "-j"], check=False, timeout=60)
     if p.returncode: raise PanelError("the mail queue could not be read")
     now, wait = time.time(), []
@@ -103,7 +106,12 @@ def check_malware():
     return {"malware:" + t["username"]: (1, "Malware found in %s" % t["username"], "%d file(s), such as %s. Open the Malware Scan page in that account's panel to move them to quarantine." % (t["n"], t["path"])) for t in scan.alarm()}
 
 
-CHECKS = [("disk:", 60, check_disk), ("service:", 0, check_services), ("backup", 60, check_backups), ("cert:", 3600, check_certs), ("mail", 300, check_mail), ("cloudflare", 60, check_cloudflare), ("malware:", 120, check_malware)]
+def check_failover():
+    from . import failover
+    return failover.check()
+
+
+CHECKS = [("failover:", 60, check_failover), ("disk:", 60, check_disk), ("service:", 0, check_services), ("backup", 60, check_backups), ("cert:", 3600, check_certs), ("mail", 300, check_mail), ("cloudflare", 60, check_cloudflare), ("malware:", 120, check_malware)]
 _ran = {}
 
 
@@ -147,6 +155,9 @@ def queue_message(news):
 
 
 def send_email(level, title, body):
+    if passive():      # mail is stopped on a standby, so the live server sends it
+        from . import failover
+        failover.ask({"op": "tell", "level": level, "title": title, "body": body}); return
     m = EmailMessage(); host = setting("hostname"); m["From"] = '"FreePanel" <%s>' % mail_from(); m["To"] = mail_to(); m["Subject"] = "[%s] %s" % (host, title)
     m["Date"] = formatdate(localtime=True); m["Message-ID"] = make_msgid(domain=mail_from().split("@")[1]); m["Auto-Submitted"] = "auto-generated"
     m.set_content("%s\n\nServer Manager: https://%s:2087/#alerts\n" % (body, host))

@@ -19,6 +19,11 @@ def main():
     a = sys.argv[1:]
     if os.geteuid(): sys.exit("Run this as root")
     if not a or a[0] in ("-h", "--help", "help"): sys.exit(__doc__)
+    if a[0] == "peer":      # the other server of a pair, over SSH
+        from . import failover
+        from .core import PanelError
+        try: return failover.serve()
+        except PanelError as e: sys.exit(str(e))
     if a[0] == "status":
         r = call("admin.status")["result"]
         for s in r["services"]: print("%-18s %s" % (s["name"], s["state"]))

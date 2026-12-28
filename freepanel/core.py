@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS alert_out(id INTEGER PRIMARY KEY, channel TEXT, level
 CREATE TABLE IF NOT EXISTS stagings(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, domain_id INTEGER UNIQUE NOT NULL REFERENCES domains(id) ON DELETE CASCADE, staging_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE, top TEXT, dbs TEXT, www INTEGER, created INTEGER, pushed INTEGER, ready INTEGER);
 CREATE TABLE IF NOT EXISTS threats(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, path TEXT, level INTEGER, what TEXT, sha TEXT, state TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS scans(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, ts INTEGER, files INTEGER);
+CREATE TABLE IF NOT EXISTS conflicts(id INTEGER PRIMARY KEY, ts INTEGER, place TEXT, item TEXT);
 CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, user_id INTEGER, username TEXT, file TEXT, size INTEGER, ts INTEGER, kind TEXT);
 """
 
@@ -174,6 +175,11 @@ def ex(sql, *a):
 def setting(key, default=""):
     r = q1("SELECT value FROM settings WHERE key=?", key)
     return r["value"] if r else default
+
+
+def passive():
+    """Whether this is the server of a pair that is not live. It holds copies, so nothing may be changed on it."""
+    return bool(setting("fo_role")) and setting("fo_state") != "live"
 
 
 def set_setting(key, value):

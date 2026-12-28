@@ -99,7 +99,7 @@ def ticket(ctx, ticket):
 def me_info(ctx):
     u = ctx.user
     r = {k: u[k] for k in ("username", "role", "email", "shell", "created")}
-    r.update(twofa=bool(u["totp_on"]), actor=ctx.actor["username"], brand=setting("brand", "FreePanel"), hostname=setting("hostname"), ip=setting("ip"), version=VERSION, features=u["uid"] is not None)
+    r.update(twofa=bool(u["totp_on"]), actor=ctx.actor["username"], brand=setting("brand", "FreePanel"), hostname=setting("hostname"), ip=setting("ip"), version=VERSION, standby=passive(), features=u["uid"] is not None)
     r["news"] = setting("news")
     if u["uid"]:
         L, c = limits_of(u), lambda s: q1(s, u["id"])["n"] or 0
@@ -217,7 +217,7 @@ def usable_package(ctx, id):
 @sync("ssh")
 def sync_ssh():
     run(["groupadd", "-r", "-f", NO_SSH])
-    want = {u["username"] for u in q("SELECT username FROM users WHERE uid IS NOT NULL AND shell=0")} & {p.pw_name for p in pwd.getpwall()}
+    want = {u["username"] for u in q("SELECT username FROM users WHERE uid IS NOT NULL AND (shell=0 OR ?)", passive())} & {p.pw_name for p in pwd.getpwall()}
     if set(grp.getgrnam(NO_SSH).gr_mem) != want: run(["gpasswd", "-M", ",".join(sorted(want)), NO_SSH])
 
 
