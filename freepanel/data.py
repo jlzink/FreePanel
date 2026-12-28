@@ -33,9 +33,17 @@ def hosts(uid):
     return ["localhost"] + [h["host"] for h in q("SELECT host FROM dbhosts WHERE user_id=?", uid)]
 
 
+def keeps_name(owner, s):
+    """Whether an account moved in from another panel can keep a database name without its own prefix: not if it looks like the server's or another account's."""
+    if (s + "_").startswith(owner + "_"): return bool(re.fullmatch(r"[a-z][a-z0-9_]{1,62}", s))
+    return bool(re.fullmatch(r"[a-z][a-z0-9_]{1,62}", s)) and not re.match(r"(mysql|mariadb|sys|root|information_schema|performance_schema|phpmyadmin|roundcube|debian|test|postgres|freepanel|hdr|hdrestore)(_|$)", s) \
+        and not any((s + "_").startswith(r["username"] + "_") for r in q("SELECT username FROM users"))
+
+
 def v_dbname(ctx, s, what):
     s = v_str(s, what, 48).lower()
     pre = ctx.user["username"] + "_"
+    if getattr(ctx, "moving", False) and keeps_name(ctx.user["username"], s): return s
     s = s if s.startswith(pre) else pre + s
     need(re.fullmatch(r"[a-z][a-z0-9_]{1,62}", s) and len(s) > len(pre), what + " may only use letters, digits and underscores")
     return s
@@ -44,7 +52,7 @@ def v_dbname(ctx, s, what):
 @api("db.list")
 def db_list(ctx):
     d = q("SELECT * FROM databases WHERE user_id=? ORDER BY name", ctx.user["id"])
-    sizes = dict(l.split("\t") for l in my("SELECT table_schema, SUM(data_length+index_length) FROM information_schema.tables WHERE table_schema LIKE %s GROUP BY 1;" % lit(ctx.user["username"] + "\\_%")).splitlines())
+    sizes = dict(l.split("\t") for l in my("SELECT table_schema, SUM(data_length+index_length) FROM information_schema.tables WHERE table_schema LIKE %s OR table_schema IN (%s) GROUP BY 1;" % (lit(ctx.user["username"] + "\\_%"), ",".join(lit(d["name"]) for d in q("SELECT name FROM databases WHERE user_id=? AND engine='mysql'", ctx.user["id"])) or "''")).splitlines())
     if any(x["engine"] == "pgsql" for x in d):
         sizes.update({"pg:" + l.split("|")[0]: l.split("|")[1] for l in pg("SELECT datname, pg_database_size(datname) FROM pg_database WHERE NOT datistemplate;").splitlines()})
     for x in d:
@@ -197,12 +205,14 @@ def db_maintain(ctx, id, action):
 def db_sso(ctx):
     """One-click phpMyAdmin: a per-account login limited to that account's databases, handed over in a single-use file."""
     name, pw = ctx.user["username"], gen_pw(32)
-    at = "%s@'localhost'" % lit(name)
-    my("CREATE USER IF NOT EXISTS {0} IDENTIFIED BY {1}; ALTER USER {0} IDENTIFIED BY {1}; GRANT ALL ON `{2}\\_%`.* TO {0};".format(at, lit(pw), name))
+    login = "sso." + name; at = "%s@'localhost'" % lit(login)      # the dot keeps it apart from names accounts can create
+    if not q1("SELECT 1 FROM dbusers WHERE engine='mysql' AND name=?", name): my("DROP USER IF EXISTS %s@'localhost';" % lit(name))
+    own_ = [d["name"] for d in q("SELECT name FROM databases WHERE user_id=? AND engine='mysql'", ctx.user["id"]) if not d["name"].startswith(name + "_")]
+    my("CREATE USER IF NOT EXISTS {0} IDENTIFIED BY {1}; ALTER USER {0} IDENTIFIED BY {1}; GRANT ALL ON `{2}\\_%`.* TO {0};".format(at, lit(pw), name) + "".join("GRANT ALL ON `%s`.* TO %s;" % (d.replace("_", "\\_"), at) for d in own_))
     tok = secrets.token_urlsafe(32); w = pwd.getpwnam("www-data")
     for f in os.listdir(SSO):
         if os.stat(SSO + "/" + f).st_mtime < time.time() - 60: os.unlink(SSO + "/" + f)
-    write_if_changed(SSO + "/" + sha(tok), json.dumps({"user": name, "password": pw, "exp": int(time.time()) + 60}), 0o600, w.pw_uid, w.pw_gid)
+    write_if_changed(SSO + "/" + sha(tok), json.dumps({"user": login, "password": pw, "exp": int(time.time()) + 60}), 0o600, w.pw_uid, w.pw_gid)
     return {"path": "/phpmyadmin/freepanel-signon.php?t=" + tok}
 
 

@@ -6,7 +6,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"); SOCK 
 XTERM = "/usr/share/nodejs/xterm"
 CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 BASE = [("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Strict-Transport-Security", "max-age=31536000")]
-UPLOADS = ("files.upload", "admin.cpanel_upload")
+UPLOADS = ("files.upload", "admin.migrate_upload")
 MAXJSON = 16 << 20
 ST = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden", 404: "404 Not Found", 413: "413 Payload Too Large", 429: "429 Too Many Requests", 500: "500 Internal Server Error", 502: "502 Bad Gateway"}
 

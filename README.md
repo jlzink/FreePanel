@@ -44,7 +44,7 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Accounts, packages, limits, suspension, resellers, signing in as an account
 - Services, updates, PHP versions, firewall, blocked addresses, mail queue, processes, logs
 - Scheduled and off-site backups, branding, server settings
-- Accounts moved in from full cPanel backups: files, email, databases, domains, DNS and scheduled tasks
+- Accounts moved in from cPanel, Plesk, Virtualmin and Webmin backups: files, email, databases, domains, DNS and scheduled tasks. PostgreSQL databases stay PostgreSQL, and databases from old MySQL versions are adjusted for MariaDB. Webmin backups hold no databases, and website files only if they were included
 - Staging copies of a site and its database, pushed back to the live site when ready
 - Nightly malware scan with quarantine, light enough for small servers
 - Cloudflare: DNS kept up to date for domains hosted there, and new domains registered from the panel

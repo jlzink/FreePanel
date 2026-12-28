@@ -268,6 +268,7 @@ def accounts_create(ctx, username, domain, password, email, package_id):
         need(a["reseller_accounts"] < 0 or n < a["reseller_accounts"], "You have reached your limit of %d accounts" % a["reseller_accounts"])
     name, dom, p = v_username(username), v_domain(domain), usable_package(ctx, package_id)
     need(not q1("SELECT 1 FROM users WHERE username=?", name), "That username is taken")
+    need(not any((x["name"] + "_").startswith(name + "_") for t in ("databases", "dbusers") for x in q("SELECT name FROM " + t)), "Another account has a database that starts with that name. Choose a different username")
     v_password(password); email = v_email(email); web_sites.domain_conflict(dom, -1)
     shell = int(json.loads(p["limits"]).get("shell", 0) > 0)
     uid = create_system_user(ctx, name, shell)
@@ -354,7 +355,7 @@ def accounts_delete(ctx, id, confirm):
         try:
             for d in dbs: drop_db(d)
             for x in dus: drop_dbuser(x, hs)
-            my("DROP USER IF EXISTS %s@'localhost';" % lit(n))
+            my("DROP USER IF EXISTS %s@'localhost'; DROP USER IF EXISTS %s@'localhost';" % (lit(n), lit("sso." + n)))
         except Exception: traceback.print_exc()     # whatever happens, the login below must go
         run(["userdel", "-r", n], check=False); run(["groupdel", n], check=False)
         for d in doms:

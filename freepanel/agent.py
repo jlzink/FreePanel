@@ -2,7 +2,7 @@
 the public web process merely forwards requests to it over a Unix socket."""
 import grp, inspect, json, os, pwd, socket, socketserver, struct, sys, threading, time, traceback
 from .core import *
-from . import accounts, alerts, apps, backup, cloudflare, cpanel, data, dns, files, mail, scan, software, staging, system, web_sites  # noqa: F401 (registers API calls)
+from . import accounts, alerts, apps, backup, cloudflare, cpanel, data, dns, files, mail, migrate, scan, software, staging, system, web_sites  # noqa: F401 (registers API calls)
 
 WEB_UID = None
 

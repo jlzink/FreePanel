@@ -4,8 +4,8 @@ from .core import *
 from . import accounts, backup, cloudflare, data, dns, files, mail, web_sites
 
 INBOX = "/var/backups/freepanel-import"
-NAME = r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,200}\.(tar|tar\.gz|tgz)"
 SKIP_HOME = ("etc", "ssl", "tmp", "logs", "access-logs", "www", ".ssh", ".cpanel", ".trash", ".cagefs", ".cl.selector", ".cphorde", ".spamassassin", ".softaculous", ".lastlogin", ".bash_history")
+PGHASH = r"md5[0-9a-f]{32}|SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"
 SERVICE = r"(cpanel|whm|webdisk|cpcontacts|cpcalendars|autodiscover|autoconfig|webmail|ftp|www|mail|localhost)(\..*)?|_(caldav|caldavs|carddav|carddavs|autodiscover)\._tcp(\..*)?|_cpanel-dcv.*|_acme-challenge.*|default\._domainkey(\..*)?"
 MOVE_MAIL = r'''
 import json, os, sys
@@ -47,7 +47,7 @@ def yam(text):
 
 def read(path, t, log):
     """Collect everything except the home folder. Database dumps go to t."""
-    A = {"root": None, "f": {}, "dbs": {}, "size": 0, "hometar": None, "zip": open(path, "rb").read(2) == b"\x1f\x8b"}
+    A = {"root": None, "f": {}, "dbs": {}, "pg": {}, "size": 0, "hometar": None, "zip": open(path, "rb").read(2) == b"\x1f\x8b"}
     try:
         with tarfile.open(path, "r|*") as tf:
             for m in tf:
@@ -62,8 +62,11 @@ def read(path, t, log):
                     f = "%s/%d.sql%s" % (t, len(A["dbs"]), x[2] or "")
                     with open(f, "wb") as o: shutil.copyfileobj(tf.extractfile(m), o, 1 << 20)
                     A["dbs"][x[1]] = f
-                elif m.size < 8 << 20 and re.fullmatch(r"(cp|userdata|va|dnszones|cron)/[^/]+|homedir/etc/[^/]+/(shadow|quota)|addons|pds|sds2?|mysql\.sql|mysql\.sql-auth\.json|psql/[^/]+", n):
-                    A["f"][n] = tf.extractfile(m).read().decode("utf-8", "replace") if not n.startswith("psql/") else ""
+                elif re.fullmatch(r"psql/[^/]+\.tar", n):
+                    A["pg"][n[5:-4]] = f = "%s/pg%d.tar" % (t, len(A["pg"]))
+                    with open(f, "wb") as o: shutil.copyfileobj(tf.extractfile(m), o, 1 << 20)
+                elif m.size < 8 << 20 and re.fullmatch(r"(cp|userdata|va|dnszones|cron)/[^/]+|homedir/etc/[^/]+/(shadow|quota)|addons|pds|sds2?|mysql\.sql|mysql\.sql-auth\.json|psql(_users|_grants)?\.sql|psql/[^/]+\.sql", n):
+                    A["f"][n] = tf.extractfile(m).read().decode("utf-8", "replace")
     except (tarfile.TarError, EOFError, OSError) as e: raise PanelError("That archive could not be read: %s" % str(e)[:200])
     return A
 
@@ -103,7 +106,7 @@ def understand(A):
             try: loc = v_local(a[0])
             except PanelError: notes.append("The mailbox %s has a name FreePanel doesn't support" % who); continue
             if x[1].lower() not in own: notes.append("The mailbox %s was not set up, because its domain can't have mailboxes here. Its messages are in the account's mail folder" % who); continue
-            h = a[1].lstrip("!"); good = re.fullmatch(r"\$(1|5|6)\$[A-Za-z0-9./$=]{20,200}", h); qv = quota.get(a[0], "0").split(":")[0]
+            h = a[1].lstrip("!"); good = re.fullmatch(r"\$(1|5|6|y|2[aby])\$[A-Za-z0-9./$=,]{20,200}", h); qv = quota.get(a[0], "0").split(":")[0]
             if not good: notes.append("The mailbox %s needs a new password" % who)
             R["boxes"].append((x[1].lower(), loc, h if good else None, int(a[1].startswith("!")), -(-int(qv) // 1048576) if qv.isdigit() else 0, x[1], a[0]))
     for d in own + [d for d, t, _, _ in R["domains"] if t == "alias"]:
@@ -141,7 +144,12 @@ def understand(A):
         if d in R["dbs"] and n in R["dbusers"]:
             L = [x for x in (y.strip().upper() for y in pr.split(",")) if x in data.PRIVS]
             if (R["dbs"][d], R["dbusers"][n]) not in {(a, b) for a, b, _ in R["grants"]}: R["grants"].append((R["dbs"][d], R["dbusers"][n], "ALL" if "ALL" in pr.upper().split()[0] else L))
-    if any(n.startswith("psql/") and n.endswith(".tar") for n in F): notes.append("PostgreSQL databases were not copied")
+    R["pgdbs"], R["pgusers"], R["pgpw"], R["pggrants"] = {}, {}, {}, []; PG = "\n".join(v for n, v in F.items() if n.startswith("psql"))
+    for n in sorted(A["pg"]): rename(n, "PostgreSQL database", R["pgdbs"])
+    for n, h in re.findall(r"""(?i)\b(?:CREATE|ALTER) (?:USER|ROLE) "?([a-z0-9_]+)"?[^;]*?PASSWORD '([^']+)'""", PG) if A["pg"] else []:
+        if n != u and n not in R["pgusers"]: rename(n, "PostgreSQL user", R["pgusers"]); R["pgpw"][n] = h if re.fullmatch(PGHASH, h) else ""
+    for d in A["pg"]:
+        on = [n for n in R["pgusers"] if re.search(r'(?i)GRANT [^;]*\b"?%s"?[^;]* TO [^;]*\b"?%s"?\b' % (re.escape(d), re.escape(n)), PG)] or list(R["pgusers"]); R["pggrants"] += [(d, n) for n in on]
     R["php"] = sorted({v for n in F if n.startswith("userdata/") for v in [yam(F[n]).get("phpversion")] if isinstance(v, str) and v})
     R["cron"] = next((F[n] for n in F if n == "cron/" + u), ""); R["zones"] = {n[9:-3].lower(): F[n] for n in F if n.startswith("dnszones/") and n.endswith(".db")}
     return R
@@ -151,7 +159,7 @@ def zone_records(R, d, c2, t):
     """Bring over DNS records the owner added, and leave out the ones that only described the old server."""
     text = R["zones"].get(d["name"])
     if not text: return
-    write_if_changed(t + "/zone", re.sub(r"(?im)^\s*\$(include|generate).*$", "", text))
+    write_if_changed(t + "/zone", re.sub(r"(?im)^([^;\"\n]*\sNS\s+)[^\s;]+", r"\1ns.invalid.", re.sub(r"(?im)^\s*\$(include|generate).*$", "", text)))      # a zone whose own name servers have no address is refused, and NS records are never copied
     p = run(["named-compilezone", "-i", "none", "-k", "ignore", "-f", "text", "-F", "text", "-s", "full", "-o", "-", d["name"], t + "/zone"], check=False); recs = []
     if p.returncode: R["notes"].append("The DNS records of %s could not be read, so it has the standard ones" % d["name"]); return
     for l in p.stdout.splitlines():
@@ -168,7 +176,7 @@ def zone_records(R, d, c2, t):
         if ty == "NS" or v == "localhost." or v == "127.0.0.1" or (n in hosted and ty in ("A", "AAAA", "CNAME")): continue
         if n.startswith("www.") and n[4:] in hosted: continue
         if ty == "AAAA" and n in local: continue
-        if re.fullmatch(SERVICE, short) and not (ty == "CNAME" and not mine(v)): continue
+        if (re.fullmatch(SERVICE, short) or short.split(".")[0] in R.get("service", ())) and not (ty == "CNAME" and not mine(v)): continue
         if ty == "MX":
             if short == "@" and (n, ttl, ty, v) not in away: continue
             prio, v = v.split(None, 1)
@@ -188,10 +196,13 @@ def zone_records(R, d, c2, t):
         if not any((h["type"], h["value"]) == (ty, r[2]) for h in have): ex("INSERT INTO dns(domain_id,name,type,value,prio,ttl) VALUES(?,?,?,?,?,?)", d["id"], *r)
 
 
+def pg_ready(dbs): need(not dbs or data.has_pg(), "This backup has PostgreSQL databases (%s). Install PostgreSQL first, under Updates & Software, then move it in again" % ", ".join(sorted(dbs)[:10]))
+
+
 def build(ctx, R, password, email, package_id, t):
     name = R["user"]; need(not q1("SELECT 1 FROM users WHERE username=?", name), "The account %s already exists here" % name)
     busy = [d for d, *_ in R["domains"] if q1("SELECT 1 FROM domains WHERE name=?", d)]; need(not busy, "Already hosted here: " + ", ".join(busy))
-    r = accounts.accounts_create(ctx, name, R["domains"][0][0], password, email or R["email"] or setting("admin_email"), package_id); u = q1("SELECT * FROM users WHERE id=?", r["id"]); c2 = Ctx(user=u); ids = {}
+    r = accounts.accounts_create(ctx, name, R["domains"][0][0], password, email or R["email"] or setting("admin_email"), package_id); u = q1("SELECT * FROM users WHERE id=?", r["id"]); c2 = Ctx(user=u); c2.moving = True; ids = {}
     row = lambda n: q1("SELECT * FROM domains WHERE name=?", n)
     if R["domains"][0][2] != "public_html": ex("UPDATE domains SET docroot=? WHERE name=?", R["domains"][0][2], R["domains"][0][0]); web_sites.ensure_docroot(u, R["domains"][0][2], R["domains"][0][0])
     for d, ty, root, parent in R["domains"][1:]: web_sites.add_domain(ctx, u, d, ty, root, row(parent) if parent else None)
@@ -213,6 +224,14 @@ def build(ctx, R, password, email, package_id, t):
         if R["hash"][old]: data.my("ALTER USER %s@'localhost' IDENTIFIED BY PASSWORD %s;" % (data.lit(n), data.lit(R["hash"][old])))
     for d, n, pr in R["grants"]:
         if pr: data.grant(c2, ids["d", d], ids["u", n], pr)
+    if R.get("pgdbs"):
+        for old, n in R["pgdbs"].items(): ids["pd", old] = data.create_db(c2, n, "pgsql")[0]
+        if not R["pgusers"]: R["pgusers"][name] = name; R["pggrants"] = [(d, name) for d in R["pgdbs"]]
+        for old, n in R["pgusers"].items():
+            ids["pu", old] = data.create_dbuser(c2, n, gen_pw(30), "pgsql")[0]; h = R["pgpw"].get(old)
+            if h: data.pg('ALTER ROLE "%s" PASSWORD %s;' % (n, data.pglit(h)))
+            else: R["notes"].append("The PostgreSQL user %s needs a new password. Set it under Databases and in the site's settings file" % n)
+        for d, n in R["pggrants"]: data.grant(c2, ids["pd", d], ids["pu", n])
     ctx.touch(*SYNC_ORDER); return u
 
 
@@ -231,7 +250,7 @@ def unpack(A, path, u):
 def bring_in(path, actor, password, email, package_id, log):
     with tempfile.TemporaryDirectory(dir=inbox(), prefix=".work-") as t:
         log("Reading the backup. Large ones take a while"); A = read(path, t, log); R = understand(A); notes = R["notes"]
-        need(shutil.disk_usage("/home").free > A["size"] * 1.2 + (1 << 29), "There isn't enough free disk space for this account")
+        pg_ready(R["pgdbs"]); need(shutil.disk_usage("/home").free > A["size"] * 1.2 + (1 << 29), "There isn't enough free disk space for this account")
         log("Creating the account %s with %d domain(s), %d mailbox(es) and %d database(s)" % (R["user"], len(R["domains"]), len(R["boxes"]), len(R["dbs"])))
         u = transact(Ctx(actor=actor), build, R, password, email, package_id, t); me = u["username"]; home = "/home/" + me
         try:
@@ -246,6 +265,9 @@ def bring_in(path, actor, password, email, package_id, log):
             for old, n in R["dbs"].items():
                 try: backup.load_db(u, "mysql", n, A["dbs"][old], log, foreign=True)
                 except PanelError as e: notes.append(str(e))
+            for old, n in R["pgdbs"].items():
+                try: backup.load_db(u, "pgsql", n, A["pg"][old], log, foreign=True)
+                except PanelError as e: notes.append(str(e))
             L = [re.sub(r"/usr/local/bin/(ea-)?php\d*|/opt/cpanel/ea-php\d+/root/usr/bin/php", "/usr/bin/php", l) for l in R["cron"].splitlines() if l.strip() and not l.startswith("SHELL=")]
             if L:
                 log("Copying scheduled tasks")
@@ -256,37 +278,3 @@ def bring_in(path, actor, password, email, package_id, log):
         log("\n%s has been moved in.\n" % me)
         for n in dict.fromkeys(notes): log("- " + n)
         log("- Test the sites, then point their DNS here. Certificates are issued by themselves after that\n- FTP accounts, email filters and autoresponders are not copied")
-
-
-# ---------------------------------------------------------------- API
-def stored(name): need(isinstance(name, str) and re.fullmatch(NAME, name), "Choose a .tar.gz file"); return inbox() + "/" + name
-
-
-@api("admin.cpanel", role="admin")
-def cpanel_list(ctx):
-    d = inbox(); L = [(n, os.stat(d + "/" + n)) for n in os.listdir(d) if re.fullmatch(NAME, n)]
-    return {"files": [{"name": n, "size": s.st_size, "ts": int(s.st_mtime)} for n, s in sorted(L)], "dir": d, "free": shutil.disk_usage(d).free}
-
-
-@api("admin.cpanel_upload", role="admin", raw=True)
-def cpanel_upload(ctx, req, rfile, wfile):
-    name, left = req["args"].get("name"), int(req["length"]); p = stored(name); need(not os.path.exists(p), "A file with that name is already here"); need(shutil.disk_usage(INBOX).free > left * 2 + (1 << 29), "There isn't enough free disk space for that file")
-    tmp = INBOX + "/.up-" + gen_pw(12)
-    try:
-        with open(tmp, "xb") as f:
-            while left:
-                b = rfile.read(min(left, 1 << 20)); need(b, "The upload was cut off"); f.write(b); left -= len(b)
-        os.rename(tmp, p)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-    log_audit(ctx, "admin.cpanel_upload", {"name": name}); wfile.write(json.dumps({"ok": 1, "result": {"name": name}}).encode() + b"\n")
-
-
-@api("admin.cpanel_import", role="admin", audit=True)
-def cpanel_import(ctx, name, password, package_id, email=""):
-    p = stored(name); need(os.path.isfile(p), "That file is gone", 404); v_password(password); accounts.usable_package(ctx, package_id); email = v_email(email) if email else ""; a = ctx.actor
-    return start_job(ctx.user["id"], "Move in " + name, lambda log: bring_in(p, a, password, email, package_id, log))
-
-
-@api("admin.cpanel_delete", role="admin", audit=True)
-def cpanel_delete(ctx, name): p = stored(name); need(os.path.isfile(p), "That file is gone", 404); os.unlink(p)

@@ -154,10 +154,10 @@ def delete(b):
 
 
 def load_db(u, engine, name, path, log, foreign=False):
-    opened = gzip.open if path.endswith(".gz") else open
+    # Database clients obey commands inside a dump, such as \! to start a program, so they never run as root here
+    who = dict(user=u["uid"], group=u["uid"], extra_groups=[], cwd="/"); opened = gzip.open if path.endswith(".gz") else open
     log("Restoring database " + name)
     if engine == "pgsql":
-        with opened(path, "rt", errors="surrogateescape") as g: sql = g.read()
         r = q1("SELECT u.name FROM dbgrants g JOIN dbusers u ON u.id=g.dbuser_id JOIN databases d ON d.id=g.db_id WHERE d.name=? AND d.engine='pgsql'", name)
         data.pg('DROP DATABASE IF EXISTS "%s" WITH (FORCE); CREATE DATABASE "%s"; REVOKE ALL ON DATABASE "%s" FROM PUBLIC;' % (name, name, name))
         # Load without superuser rights: a dump is account-controlled data
@@ -165,17 +165,35 @@ def load_db(u, engine, name, path, log, foreign=False):
         need(role, "Database %s has no user to restore as" % name)
         data.pg('GRANT ALL ON DATABASE "{0}" TO "{1}";\n\\c "{0}"\nGRANT ALL ON SCHEMA public TO "{1}";'.format(name, role)); pw = gen_pw(30); tmp = "hdrestore_" + gen_pw(8).lower()
         data.pg('CREATE ROLE "%s" LOGIN PASSWORD %s IN ROLE "%s";' % (tmp, data.pglit(pw), role))
-        try: run(["psql", "-X", "-q", "-h", "127.0.0.1", "-U", tmp, name], input='SET ROLE "%s";\n' % role + sql, env={"PGPASSWORD": pw}, timeout=3600, check=False)
+        try:
+            with opened(path, "rb") as g, tempfile.TemporaryFile() as errs:
+                head = g.read(262); g.seek(0); conv = None; env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PGPASSWORD": pw}
+                p = subprocess.Popen(["psql", "-X", "-q", "-h", "127.0.0.1", "-U", tmp, name], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errs, env=env, **who)
+                try:
+                    p.stdin.write(('SET ROLE "%s";\n' % role).encode())
+                    if head[:5] == b"PGDMP" or head[257:262] == b"ustar":      # PostgreSQL's own archive formats
+                        p.stdin.flush(); conv = subprocess.Popen(["pg_restore", "--no-owner", "--no-acl", "-f", "-"], stdin=subprocess.PIPE, stdout=p.stdin, stderr=errs, env=env, **who)
+                    shutil.copyfileobj(g, (conv or p).stdin, 1 << 20)
+                except BrokenPipeError: pass
+                for c in (conv, p):
+                    if c:
+                        try: c.stdin.close()
+                        except BrokenPipeError: pass
+                        c.wait()
+                errs.seek(0); bad = [l for l in errs.read(1 << 20).decode("utf-8", "replace").splitlines() if re.search(r"ERROR|FATAL|error:", l) and not re.search(r'role "[^"]*" does not exist|must be (owner|able|member)|permission denied to set|already exists', l)]
+            need(not (foreign and bad), "Database %s was not copied completely: %s" % (name, " ".join(bad)[:300]))
         finally: data.pg('DROP ROLE "%s";' % tmp)
         return
     pw, tmp = gen_pw(32), "hdr_" + gen_pw(10).lower(); at = data.lit(tmp) + "@'localhost'"
     data.my("DROP DATABASE IF EXISTS `{0}`; CREATE DATABASE `{0}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER {1} IDENTIFIED BY {2}; GRANT ALL ON `{3}`.* TO {1};".format(name, at, data.lit(pw), name.replace("_", "\\_")))
     try:   # restore with rights to this one database only: a dump is account-controlled data
-        p = subprocess.Popen(["mariadb", "--no-defaults", "-u", tmp, "--default-character-set=utf8mb4", name], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin", "MYSQL_PWD": pw}, cwd="/")
+        p = subprocess.Popen(["mariadb", "--no-defaults", "-u", tmp, "--default-character-set=utf8mb4", name], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin", "MYSQL_PWD": pw}, **who)
         rx = re.compile(rb"DEFINER=`[^`]*`@`[^`]*`")
         try:
+            if foreign: p.stdin.write(b"SET SESSION sql_mode='';\n")      # old versions allowed dates such as 0000-00-00
             with opened(path, "rb") as g:
                 for l in g:
+                    if foreign and l[:1] in b") " and l[:1]: l = re.sub(rb"^\)(.*?) TYPE=(\w+)", rb")\1 ENGINE=\2", re.sub(rb"^(\s+`[^`]+` timestamp)\((8|10|12|14)\)", rb"\1", l))      # MySQL 4
                     if foreign and l[:6] != b"INSERT": l = re.sub(rb"utf8mb4_(0900_\w+|uca1400_\w+)", b"utf8mb4_unicode_ci", l)      # sorting rules only other database versions have
                     p.stdin.write(rx.sub(b"", l) if l[:3] in (b"/*!", b"CRE") else l)
             p.stdin.close()
@@ -214,13 +232,13 @@ def recreate(ctx, meta, actor):
         else: write_if_changed("%s/custom/%s.%s" % (SSL_DIR, dom, "crt" if kind == "crt" else "key"), v, 0o644 if kind == "crt" else 0o600)
     u = q1("SELECT * FROM users WHERE id=?", id); c2 = Ctx(user=u); hs = data.hosts(id)
     for x in q("SELECT * FROM dbusers WHERE user_id=?", id):
-        need(x["name"].startswith(name + "_") and re.fullmatch(r"[a-z0-9_]+", x["name"]), "Bad database user in backup")
+        need(data.keeps_name(name, x["name"]) or x["engine"] == "pgsql" and re.fullmatch(name + r"_[a-z0-9_]+", x["name"]), "Bad database user in backup")
         if x["engine"] == "mysql":
             h = meta["dbhash"].get(x["name"], ""); need(re.fullmatch(r"\*[0-9A-F]{40}", h), "Bad password hash in backup")
             for hh in hs: data.my("CREATE USER %s@%s IDENTIFIED BY PASSWORD %s;" % (data.lit(x["name"]), data.lit(hh), data.lit(h))); ctx.on_fail(lambda n=x["name"], hh=hh: data.my("DROP USER IF EXISTS %s@%s;" % (data.lit(n), data.lit(hh))))
         elif data.has_pg(): data.pg('CREATE ROLE "%s" LOGIN PASSWORD %s;' % (x["name"], data.pglit(gen_pw())))
     for x in q("SELECT * FROM databases WHERE user_id=?", id):
-        need(x["name"].startswith(name + "_") and re.fullmatch(r"[a-z0-9_]+", x["name"]), "Bad database in backup")
+        need(data.keeps_name(name, x["name"]) or x["engine"] == "pgsql" and re.fullmatch(name + r"_[a-z0-9_]+", x["name"]), "Bad database in backup")
         if x["engine"] == "mysql": data.my("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" % x["name"])
         elif data.has_pg(): data.pg('CREATE DATABASE "%s";' % x["name"])
     for g in q("SELECT g.* FROM dbgrants g JOIN databases d ON d.id=g.db_id WHERE d.user_id=?", id): data.grant(c2, g["db_id"], g["dbuser_id"], g["privs"] if g["privs"] == "ALL" else g["privs"].split(","))

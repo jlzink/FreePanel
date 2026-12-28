@@ -103,7 +103,7 @@ apt_ install --no-install-recommends \
   postfix libsasl2-modules dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve dovecot-managesieved rspamd pure-ftpd \
   roundcube-core roundcube-sqlite3 roundcube-plugins phpmyadmin \
   certbot openssl fail2ban python3-systemd ufw cron logrotate quota tzdata hostname \
-  git curl rsync unzip zip bzip2 xz-utils rclone restic composer goaccess qrencode node-xterm nodejs npm python3-venv \
+  git curl rsync unzip zip bzip2 xz-utils zstd rclone restic composer goaccess qrencode node-xterm nodejs npm python3-venv \
   python3 gunicorn openssh-server openssh-client sudo ca-certificates procps psmisc util-linux
 PHPV=$(ls -d /etc/php/*/fpm | cut -d/ -f4 | sort -V | tail -1)
 chmod 755 /run/php 2>/dev/null || true
@@ -337,7 +337,7 @@ After=network.target freepanel-agent.service
 User=freepanel
 Group=freepanel
 Environment=PYTHONPATH=$LIB PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/gunicorn --chdir / --worker-class gthread --workers 2 --threads 24 --timeout 120 --keep-alive 15 --bind $A:2083 --bind $A:2087 --certfile /etc/freepanel/ssl/server.crt --keyfile /etc/freepanel/ssl/server.key --worker-tmp-dir /dev/shm freepanel.web:app
+ExecStart=/usr/bin/gunicorn --chdir / --worker-class gthread --workers 2 --threads 24 --timeout 120 --keep-alive 15 --bind $A:2083 --bind $A:2087 --certfile /etc/freepanel/ssl/server.crt --keyfile /etc/freepanel/ssl/server.key --worker-tmp-dir /dev/shm$(gunicorn --help 2>/dev/null | grep -q -- --no-control-socket && echo " --no-control-socket") freepanel.web:app
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes
