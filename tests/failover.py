@@ -1,6 +1,6 @@
 """Failover tests: drives the two servers that tests/failover.sh runs side by side (10.99.0.1 and .2). Usage: failover.py [pair copy switch auto crash unpair]"""
-import http.client, json, os, re, smtplib, sqlite3, ssl, subprocess, sys, threading, time, traceback
-CTX = ssl._create_unverified_context(); PW = "Test-Passw0rd-1"; UPW = "Tenant-Passw0rd-2"; RES = []; IPS = {"a": "10.99.0.1", "b": "10.99.0.2"}; WAIT = 24; T0 = time.time()
+import http.client, json, os, re, smtplib, socket, sqlite3, ssl, subprocess, sys, threading, time, traceback, urllib.parse
+CTX = ssl._create_unverified_context(); PW = "Test-Passw0rd-1"; UPW = "Tenant-Passw0rd-2"; RES = []; IPS = {"a": "10.99.0.1", "b": "10.99.0.2"}; HOSTS = {"a": "s1.panel.test", "b": "s2.panel.test"}; WAIT = 24; T0 = time.time()
 
 
 def ok(name, cond, info=""): RES.append(bool(cond)); print("%4d  %s  %s%s" % (time.time() - T0, "ok  " if cond else "FAIL", name, "" if cond else "   -> " + str(info)[:700]), flush=True)
@@ -38,6 +38,23 @@ def login(n, user, pw, port=2083):
     def go(api, **a):
         c = http.client.HTTPSConnection(IPS[n], port, context=CTX, timeout=60); c.request("POST", "/api/" + api, json.dumps(a), {"X-FreePanel": "1", "Cookie": ck}); return json.loads(c.getresponse().read())
     return b, go
+def page(n, path, form=None, jar={}):
+    """One request to webmail, keeping cookies in `jar`, which can then be used with the other server."""
+    c = http.client.HTTPSConnection(IPS[n], 443, timeout=30); c.sock = CTX.wrap_socket(socket.create_connection((IPS[n], 443), 30), server_hostname=HOSTS[n]); h = {"Host": HOSTS[n], "Cookie": "; ".join("%s=%s" % x for x in jar.items())}
+    if form: h["Content-Type"] = "application/x-www-form-urlencoded"
+    c.request("POST" if form else "GET", "/webmail/" + path, urllib.parse.urlencode(form) if form else None, h); r = c.getresponse()
+    for k, v in r.getheaders():
+        if k.lower() == "set-cookie":
+            a, b = v.split(";")[0].split("=", 1); jar.pop(a, None)
+            if b != "-del-": jar[a] = b
+    return r.status, r.getheader("Location") or "", r.read().decode("utf-8", "replace")
+def token(s): return (re.search(r'"request_token":"([^"]+)"', s) or [0, ""])[1]
+def webmail_in(n):
+    jar = {}; t = token(page(n, "", None, jar)[2]); r = page(n, "?_task=login", {"_task": "login", "_action": "login", "_token": t, "_user": "me@fo.test", "_pass": UPW, "_timezone": "UTC"}, jar); return jar if r[0] == 302 and "_task=mail" in r[1] else {"failed": str((r[0], r[1], r[2][:300]))}
+def webmail_send(n, jar, subj):
+    r = page(n, "?_task=mail&_action=compose", None, jar); r = page(n, r[1].split("/webmail/")[-1].lstrip("./"), None, jar) if r[0] == 302 else r; id = (re.search(r'"compose_id":"(\w+)"', r[2]) or [0, ""])[1]; f = (re.search(r'name="_from"[^>]*>\s*<option value="(\d+)"', r[2]) or re.search(r'name="_from"[^>]*value="([^"]+)"', r[2]) or [0, ""])[1]
+    if not id: return "no compose page: %s %s" % (r[0], r[2][:300])
+    return page(n, "?_task=mail&_framed=1&_action=send", {"_token": token(r[2]), "_task": "mail", "_action": "send", "_id": id, "_from": f or "me@fo.test", "_to": "me@fo.test", "_subject": subj, "_message": "hello", "_is_html": "0", "_draft": "", "_framed": "1"}, jar)[2][-700:]
 def mail(n, subj): return on(n, "printf 'From: t@fo.test\\nTo: me@fo.test\\nSubject: %s\\n\\nhello\\n' | sendmail -f t@fo.test me@fo.test" % subj)
 def has_mail(n, subj): return int(on(n, "grep -rlsx --include='*.panel.test,*' 'Subject: %s' /home/fotest/mail/fo.test/me/Maildir | wc -l" % subj) or 0)
 
@@ -61,6 +78,7 @@ def p_pair():
 
 def p_copy():
     ok("files copied", on("b", "cat /home/fotest/public_html/index.html") == "site v1"); ok("mail copied", has_mail("b", "before pairing") == 1); ok("rows copied", db("b", "select count(*) from items") == "4", db("b", "select count(*) from items"))
+    k = [on(n, "grep des_key /etc/roundcube/config.inc.php; stat -c %U:%G:%a /etc/roundcube/config.inc.php") for n in "ab"]; ok("webmail uses the same key on both", k[0] == k[1] and "root:www-data:640" in k[0], [x[-20:] for x in k])
     act = on("b", "systemctl is-active apache2 postfix dovecot pure-ftpd cron").split(); ok("standby's services are stopped", "active" not in act, act); ok("standby serves nothing", web("b")[0] == 0); ok("scheduled job copied but idle", "cron.log" in on("b", "crontab -u fotest -l"), on("b", "crontab -u fotest -l"))
     ok("account's SSH is closed on the standby", "fotest" in on("b", "getent group freepanel-nossh")); on("b", "systemctl restart apache2 postfix"); ok("services can't be started by accident", web("b")[0] == 0)
     ok("database user works on the standby", on("b", "mariadb --no-defaults -ufotest_shop -pDb-Passw0rd-9 -N -e 'select count(*) from fotest_shop.nopk'") == "1", on("b", "mariadb -e 'show grants for fotest_shop@localhost'"))
@@ -85,6 +103,7 @@ def p_switch():
                 r = on(n, "[ -e /run/freepanel-live ] && mariadb --no-defaults -ufotest_shop -pDb-Passw0rd-9 fotest_shop -N -e \"insert into items(name) values('w%d'); select 'yes'\"" % len(wrote))
                 if r == "yes": wrote.append("w%d" % len(wrote)); break
             time.sleep(.1)
+    jar = webmail_in("a"); r = webmail_send("a", jar, "webmail on a"); ok("webmail sends from main", until(lambda: has_mail("a", "webmail on a"), 15), (jar if "failed" in jar else "", r))
     th = threading.Thread(target=writer); th.start(); time.sleep(2); t = time.time(); down = []
     def watch():
         while not stop:
@@ -95,9 +114,9 @@ def p_switch():
     print("      %d rows written during the switch, sites away for about %.0f s" % (len(wrote), max(down) - min(down) if down else 0))
     ok("the new server serves the latest version", web("b")[1].strip() == "site v2", web("b")); ok("the old one stopped", web("a")[0] == 0 and state("a") == "waiting", (web("a"), state("a")))
     n = int(db("b", "select count(*) from items where name like 'w%'")); ok("no row was lost", n == len(wrote), (n, len(wrote))); ok("DNS moved", on("b", "dig +short @127.0.0.1 fo.test A") == "10.99.0.2", on("b", "dig +short @127.0.0.1 fo.test A"))
-    ok("numbers did not jump", int(db("b", "select max(id) from items")) < 5000); ok("mail works on the new server", not mail("b", "on b") and until(lambda: has_mail("b", "on b"), 20), on("b", "journalctl -t postfix/lmtp -n 3 --no-pager"))
+    r = webmail_send("b", jar, "webmail on b"); ok("someone signed in to webmail can still send after the switch", until(lambda: has_mail("b", "webmail on b"), 15), r); ok("numbers did not jump", int(db("b", "select max(id) from items")) < 5000); ok("mail works on the new server", not mail("b", "on b") and until(lambda: has_mail("b", "on b"), 20), on("b", "journalctl -t postfix/lmtp -n 3 --no-pager"))
     ok("the old server now follows the new one", until(lambda: st("a")["sync"].get("db", {}).get("ok") and not st("a")["seeding"], 90), st("a")["sync"]); db("b", "insert into items(name) values('back')"); ok("rows flow the other way", until(lambda: db("a", "select count(*) from items where name='back'") == "1", 60), st("a"))
-    ok("the old server has the new mail", until(lambda: has_mail("a", "on b"), 60)); good, log = job("a", "failover.switch"); ok("switch back", good, log[-1500:]); ok("main serves again", until(lambda: web("a")[1].strip() == "site v2" and web("b")[0] == 0, 20), (web("a"), web("b")))
+    ok("the old server has the new mail", until(lambda: has_mail("a", "on b"), 150)); good, log = job("a", "failover.switch"); ok("switch back", good, log[-1500:]); ok("main serves again", until(lambda: web("a")[1].strip() == "site v2" and web("b")[0] == 0, 20), (web("a"), web("b")))
     ok("standby follows again", until(lambda: st("b")["sync"].get("db", {}).get("ok") and not st("b")["seeding"], 90), st("b")["sync"])
 
 

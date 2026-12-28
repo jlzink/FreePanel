@@ -362,6 +362,19 @@ def serve():
 ROUNDCUBE = "/var/lib/dbconfig-common/sqlite3/roundcube/roundcube"
 
 
+RCCONF, RCKEY = "/etc/roundcube/config.inc.php", re.compile(r"^(\s*\$config\['des_key'\]\s*=\s*)(['\"])([^'\"\\\n]{8,128})\2;", re.M)
+
+
+def webmail_key(new=""):
+    """The key that locks the passwords of people signed in to webmail. Both servers need the same one, or those people can't send after a switch."""
+    try: s = open(RCCONF, encoding="utf-8", newline="").read()
+    except OSError: return ""
+    m = RCKEY.findall(s)
+    if new and m and m[-1][2] != new and re.fullmatch(r"[^'\"\\\n]{8,128}", new):
+        st = os.stat(RCCONF); write_if_changed(RCCONF, RCKEY.sub(lambda x: "%s'%s';" % (x[1], new), s), st.st_mode & 0o7777, st.st_uid, st.st_gid)
+    return new or (m[-1][2] if m else "")
+
+
 # ---------------------------------------------------------------- the panel's own data
 def crontabs():
     out = {}
@@ -373,7 +386,7 @@ def crontabs():
 
 def export():
     db().execute("BEGIN")
-    try: return {"now": int(time.time()), "ip": setting("ip"), "tables": {t: q("SELECT * FROM " + t) for t in TABLES}, "settings": {r["key"]: r["value"] for r in q("SELECT * FROM settings") if r["key"] not in LOCAL and (r["key"] in SHARED or not r["key"].startswith("fo_"))}, "cron": crontabs()}
+    try: return {"now": int(time.time()), "ip": setting("ip"), "webmail_key": webmail_key(), "tables": {t: q("SELECT * FROM " + t) for t in TABLES}, "settings": {r["key"]: r["value"] for r in q("SELECT * FROM settings") if r["key"] not in LOCAL and (r["key"] in SHARED or not r["key"].startswith("fo_"))}, "cron": crontabs()}
     finally: db().execute("COMMIT")
 
 
@@ -436,7 +449,7 @@ def sync(log, accept=False, only=""):
         for s in sysdirs():
             if os.path.isdir(s): rsync(s + "/", s + "/", *(["--delete"] + keep if s == "/etc/letsencrypt" else ["--delete"]))
         rsync("/etc/letsencrypt/", "/etc/letsencrypt/", "-f", "+ /accounts/***", "-f", "- *")
-        apply(d, log, accept); note("fo_rev", rev_of(d))
+        apply(d, log, accept); webmail_key(d.get("webmail_key") or ""); note("fo_rev", rev_of(d))
         if only == "panel": return
     users = q("SELECT * FROM users WHERE uid IS NOT NULL ORDER BY username")
     for u in users:

@@ -15,6 +15,7 @@ up)
   sysctl -qw net.bridge.bridge-nf-call-iptables=0 2>/dev/null
   sysctl -qw net.ipv4.ip_forward=1; iptables -t nat -C POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE
   i=0; for n in a b; do i=$((i+1)); mkdir -p $R/$n/{up,work,root}; mount -t overlay o -o lowerdir=$B,upperdir=$R/$n/up,workdir=$R/$n/work $R/$n/root
+    ip link del v$n 2>/dev/null; for _ in $(seq 20); do ip link show v$n >/dev/null 2>&1 || break; sleep .5; done
     ip netns add $n; ip link add v$n type veth peer name eth0 netns $n; ip link set v$n master brfp up; ip -n $n addr add 10.99.0.$i/24 dev eth0; ip -n $n link set eth0 up; ip -n $n link set lo up; ip -n $n route add default via 10.99.0.254
     T=$R/$n/root; rm -f $T/etc/ssh/ssh_host_* $T/etc/wsl.conf; ssh-keygen -A -f $T >/dev/null; systemd-id128 new >$T/etc/machine-id
     h=s$i.panel.test; echo $h >$T/etc/hostname; printf "127.0.0.1 localhost\n127.0.1.1 $h\n" >$T/etc/hosts; rm -f $T/etc/resolv.conf; echo "nameserver 127.0.0.1" >$T/etc/resolv.conf
