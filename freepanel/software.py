@@ -50,11 +50,12 @@ def src_drupal(phpv):
 
 
 def src_flarum(phpv):
-    base = "https://api.github.com/repos/flarum/installation-packages/contents/packages"; k = lambda n: [int(x) for x in re.findall(r"\d+", n)]
-    for major in sorted((x["name"] for x in json.loads(fetch(base)) if x["type"] == "dir"), key=k, reverse=True):
-        for ver in sorted((x["name"] for x in json.loads(fetch(base + "/" + major)) if x["type"] == "dir"), key=k, reverse=True):
-            for f in json.loads(fetch("%s/%s/%s" % (base, major, ver))):
-                if "no-public-dir" in f["name"] and f["name"].endswith("php%s.tar.gz" % phpv): return f["download_url"], None, ver.lstrip("v")
+    """Their packages are attached to releases, one for each PHP version."""
+    rel = [r for r in json.loads(fetch("https://api.github.com/repos/flarum/installation-packages/releases?per_page=50")) if not r["prerelease"] and not r["draft"]]
+    for r in sorted(rel, key=lambda r: [int(x) for x in re.findall(r"\d+", r["tag_name"])], reverse=True):
+        for a in r["assets"]:
+            if "no-public-dir" in a["name"] and a["name"].endswith("php%s.tar.gz" % phpv):
+                d = a.get("digest") or ""; return a["browser_download_url"], d[7:] if d.startswith("sha256:") else None, r["tag_name"].lstrip("v")
     raise PanelError("Flarum has no package for PHP %s yet. Choose another PHP version for this domain first" % phpv)
 
 

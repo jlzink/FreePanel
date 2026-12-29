@@ -1,10 +1,10 @@
 # FreePanel
 
-A web hosting control panel for Ubuntu 24.04 and 26.04, in the spirit of cPanel and WHM. One script turns a fresh server into a complete web, mail, DNS and database host.
+A web hosting control panel for Ubuntu 24.04, Ubuntu 26.04 and Debian 13, in the spirit of cPanel and WHM. One script turns a fresh server into a complete web, mail, DNS and database host.
 
 ## Install
 
-You need a **fresh** Ubuntu 24.04 or 26.04 server with root access, at least 1 GB of memory (2 GB recommended) and 5 GB of free disk space. Download `dist/freepanel-install.sh` to the server, then run:
+You need a **fresh** Ubuntu 24.04, Ubuntu 26.04 or Debian 13 server with root access, at least 1 GB of memory (2 GB recommended) and 5 GB of free disk space. Download `dist/freepanel-install.sh` to the server, then run:
 
 ```sh
 sudo bash freepanel-install.sh
@@ -73,7 +73,7 @@ An administrator must accept the Let's Encrypt subscriber agreement first, durin
 - Each site, PHP pool, cron job and file operation runs as the account's own Unix user.
 - Service configuration is generated from the database in `/var/lib/freepanel`, so manual edits to generated files are overwritten. `freepanel rebuild` regenerates everything.
 
-It uses Apache, PHP-FPM, MariaDB, BIND, Postfix, Dovecot, Rspamd, Pure-FTPd, Roundcube, phpMyAdmin, Certbot, Fail2ban and UFW from the Ubuntu archive. The panel is written in Python with no third-party modules other than Ubuntu's Gunicorn.
+It uses Apache, PHP-FPM, MariaDB, BIND, Postfix, Dovecot, Rspamd, Pure-FTPd, Roundcube, phpMyAdmin, Certbot, Fail2ban and UFW from the Ubuntu or Debian archive. The panel is written in Python with no third-party modules other than the packaged Gunicorn.
 
 ## Command line
 

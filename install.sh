@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FreePanel installer. Turns a fresh Ubuntu 24.04 or 26.04 server into a web hosting server with a control panel.
+# FreePanel installer. Turns a fresh Ubuntu 24.04, Ubuntu 26.04 or Debian 13 server into a web hosting server with a control panel.
 #
 #   sudo bash freepanel-install.sh
 #
@@ -39,7 +39,7 @@ echo "$N"
 [ "$(id -u)" = 0 ] || die "Run this as root, for example: sudo bash $0"
 [ -d /run/systemd/system ] || die "This server is not running systemd"
 . /etc/os-release
-case "$ID-$VERSION_ID" in ubuntu-24.04|ubuntu-26.04) ;; *) [ $FORCE = 1 ] || die "FreePanel supports Ubuntu 24.04 and 26.04; this is $PRETTY_NAME. Use --force to try anyway";; esac
+case "$ID-$VERSION_ID" in ubuntu-24.04|ubuntu-26.04|debian-13) ;; *) [ $FORCE = 1 ] || die "FreePanel supports Ubuntu 24.04, Ubuntu 26.04 and Debian 13; this is $PRETTY_NAME. Use --force to try anyway";; esac
 UPGRADE=0; [ -f /etc/freepanel/installed ] && UPGRADE=1
 if [ ! -f /var/lib/freepanel/panel.db ] && [ $FORCE = 0 ]; then   # a database without the marker is an interrupted install: carry on
   for p in apache2 nginx mariadb-server mysql-server postfix dovecot-core bind9; do
@@ -85,8 +85,15 @@ fi
 # ---- packages
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 LC_ALL=C.UTF-8
 apt_() { apt-get -y -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 "$@" >>"$LOG" 2>&1; }
+# The PHP repository that Updates & Software can add (and its frozen predecessor on Launchpad) also carries newer "default PHP" packages, which would move webmail
+# and every new site to another PHP version. Only the versions someone asks for should come from there.
+mkdir -p /etc/apt/preferences.d
+for o in "release o=LP-PPA-ondrej-php" "origin packages.sury.org"; do
+  printf 'Package: php-common\nPin: %s\nPin-Priority: 500\n\nPackage: src:php-defaults php-imagick\nPin: %s\nPin-Priority: 1\n\n' "$o" "$o"
+done >/etc/apt/preferences.d/freepanel-php
 step "Refreshing package lists"; apt_ update
-if ! apt-cache show libapache2-mpm-itk >/dev/null 2>&1; then apt_ install software-properties-common; add-apt-repository -y universe >>"$LOG" 2>&1; apt_ update; fi
+if [ "$ID" = ubuntu ] && ! apt-cache show libapache2-mpm-itk >/dev/null 2>&1; then apt_ install software-properties-common; add-apt-repository -y universe >>"$LOG" 2>&1; apt_ update; fi
+PHPV=$(apt-cache depends php-fpm | grep -oE 'php[0-9]+\.[0-9]+-fpm' | head -1 | grep -oE '[0-9]+\.[0-9]+') || die "No PHP package was found; see $LOG"   # the system's own version
 debconf-set-selections <<X
 postfix postfix/main_mailer_type select No configuration
 phpmyadmin phpmyadmin/dbconfig-install boolean false
@@ -98,14 +105,13 @@ X
 step "Installing web, database, mail, DNS and FTP software (a few minutes)"
 apt_ install --no-install-recommends \
   apache2 apache2-utils libapache2-mpm-itk libapache2-mod-security2 modsecurity-crs ssl-cert \
-  php-fpm php-cli php-mysql php-pgsql php-sqlite3 php-curl php-gd php-intl php-mbstring php-xml php-zip php-bcmath php-soap php-imagick php-bz2 php-gmp \
+  php-fpm php-cli php-mysql php-pgsql php-sqlite3 php-curl php-gd php-intl php-mbstring php-xml php-zip php-bcmath php-soap php$PHPV-imagick php-bz2 php-gmp \
   mariadb-server mariadb-client bind9 bind9-utils bind9-dnsutils \
   postfix libsasl2-modules dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve dovecot-managesieved rspamd pure-ftpd \
   roundcube-core roundcube-sqlite3 roundcube-plugins phpmyadmin \
   certbot openssl fail2ban python3-systemd ufw cron logrotate quota tzdata hostname \
   git curl rsync unzip zip bzip2 xz-utils zstd rclone restic composer goaccess qrencode node-xterm nodejs npm python3-venv \
   python3 gunicorn openssh-server openssh-client sudo ca-certificates procps psmisc util-linux
-PHPV=$(ls -d /etc/php/*/fpm | cut -d/ -f4 | sort -V | tail -1)
 chmod 755 /run/php 2>/dev/null || true
 
 # ---- panel files
@@ -197,9 +203,11 @@ for j in gc cleandb; do
 done
 systemctl daemon-reload; systemctl reset-failed roundcube-gc.service roundcube-cleandb.service 2>/dev/null || true
 
-# Webmail gets its own PHP pool. PHP 8.5 added array_first(), which Ubuntu's Roundcube also defines; disabling the
+# Webmail gets its own PHP pool. PHP 8.5 added array_first(), which the packaged Roundcube also defines; disabling the
 # built-in one lets Roundcube define its own. On other PHP versions this has no effect.
-rm -f /etc/php/*/fpm/pool.d/freepanel-webmail.conf
+for f in /etc/php/*/fpm/pool.d/freepanel-webmail.conf; do   # when webmail changes PHP version, the old one has to let go of the socket first
+  v=$(echo "$f" | cut -d/ -f4); [ -f "$f" ] && [ "$v" != "$PHPV" ] && { rm -f "$f"; systemctl restart "php$v-fpm" || true; }
+done
 cat >/etc/php/$PHPV/fpm/pool.d/freepanel-webmail.conf <<'X'
 [freepanel-webmail]
 user = www-data

@@ -1,5 +1,5 @@
 """Server Manager: status, services, firewall, updates, settings; plus traffic accounting, statistics and the scheduler."""
-import glob, json, os, re, shutil, socket, threading, time, traceback
+import glob, json, os, re, shutil, socket, tempfile, threading, time, traceback
 from .core import *
 from . import web_sites, mail
 
@@ -135,7 +135,7 @@ APTI = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "-o", "DPkg::L
 @api("admin.updates", role="admin")
 def updates(ctx):
     r = [dict(name=m[0], new=m[1], old=m[2]) for m in re.findall(r"^([^/\s]+)/\S+ (\S+) \S+ \[upgradable from: ([^\]]+)\]", run(["apt", "list", "--upgradable"], check=False).stdout, re.M)]
-    return {"packages": r, "auto": os.path.exists("/etc/apt/apt.conf.d/52freepanel-auto"), "php": web_sites.php_versions(), "pgsql": bool(shutil.which("psql")) and os.path.isdir("/etc/postgresql"), "ubuntu": "ID=ubuntu" in open("/etc/os-release").read()}
+    return {"packages": r, "auto": os.path.exists("/etc/apt/apt.conf.d/52freepanel-auto"), "php": web_sites.php_versions(), "pgsql": bool(shutil.which("psql")) and os.path.isdir("/etc/postgresql")}
 
 
 @api("admin.update_run", role="admin", audit=True)
@@ -159,13 +159,19 @@ def install_extra(ctx, what):
 
     def job(log):
         if what.startswith("php"):
-            if run(["apt-cache", "show", what + "-fpm"], check=False).returncode:
-                need("ID=ubuntu" in open("/etc/os-release").read(), "Extra PHP versions are only automated on Ubuntu")
-                log("Adding the ondrej/php repository, the standard source for additional PHP versions")
-                run_logged(APTI + ["install", "software-properties-common"], log, env=APT); run_logged(["add-apt-repository", "-y", "ppa:ondrej/php"], log, env=APT); run_logged(["apt-get", "update"], log, env=APT)
+            old = glob.glob("/etc/apt/sources.list.d/ondrej-ubuntu-php*")   # the maintainer's earlier Ubuntu repository gets no more updates
+            if old or run(["apt-cache", "show", what + "-fpm"], check=False).returncode:
+                rel = dict(re.findall(r'^(\w+)="?([^"\n]*)', open("/etc/os-release").read(), re.M))
+                need(rel["ID"] in ("ubuntu", "debian"), "Extra PHP versions are only automated on Ubuntu and Debian")
+                log("Adding the packages.sury.org repository, the standard source for additional PHP versions")
+                with tempfile.TemporaryDirectory() as t:
+                    run_logged(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-m", "60", "--retry", "2", "-o", t + "/key.deb", "https://packages.sury.org/debsuryorg-archive-keyring.deb"], log); run_logged(["dpkg", "-i", t + "/key.deb"], log, env=APT)
+                write_if_changed("/etc/apt/sources.list.d/php.sources", "Types: deb\nURIs: https://packages.sury.org/php/\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/debsuryorg-archive-keyring.gpg\n" % rel["VERSION_CODENAME"])
+                for f in old: os.unlink(f)
+                run_logged(["apt-get", "update"], log, env=APT)
             mods = "fpm cli mysql pgsql sqlite3 curl gd intl mbstring xml zip bcmath soap bz2 gmp opcache imagick".split()
             have = [m for m in mods if not run(["apt-cache", "show", "%s-%s" % (what, m)], check=False).returncode]
-            need("fpm" in have, "%s is not available for this version of Ubuntu" % what)
+            need("fpm" in have, "%s is not available for this server's operating system" % what)
             run_logged(APTI + ["install", "--no-install-recommends"] + ["%s-%s" % (what, m) for m in have], log, env=APT)
         else:
             run_logged(APTI + ["install", "postgresql"], log, env=APT)
