@@ -99,7 +99,7 @@ def ticket(ctx, ticket):
 def me_info(ctx):
     u = ctx.user
     r = {k: u[k] for k in ("username", "role", "email", "shell", "created")}
-    r.update(twofa=bool(u["totp_on"]), actor=ctx.actor["username"], brand=setting("brand", "FreePanel"), hostname=setting("hostname"), ip=setting("ip"), version=VERSION, standby=passive(), features=u["uid"] is not None)
+    r.update(twofa=bool(u["totp_on"]), actor=ctx.actor["username"], brand=setting("brand", "FreePanel"), hostname=setting("hostname"), ip=user_ip(u), version=VERSION, standby=passive(), features=u["uid"] is not None)
     r["news"] = setting("news")
     if u["uid"]:
         L, c = limits_of(u), lambda s: q1(s, u["id"])["n"] or 0
@@ -251,7 +251,7 @@ def apply_quota(user):
 @api("accounts.list", role="reseller")
 def accounts_list(ctx):
     adm, m = ctx.actor["role"] == "admin", time.strftime("%Y-%m") + "%"
-    rows = q("""SELECT u.id,u.username,u.role,u.email,u.uid,u.suspended,u.suspend_reason,u.shell,u.disk_used,u.created,u.package_id,u.reseller_accounts,u.totp_on,
+    rows = q("""SELECT u.id,u.username,u.role,u.email,u.uid,u.suspended,u.suspend_reason,u.shell,u.disk_used,u.created,u.package_id,u.reseller_accounts,u.totp_on,u.ip,
       p.name package, o.username owner, d.name domain, (SELECT sum(t.bytes) FROM traffic t JOIN domains x ON x.id=t.domain_id WHERE x.user_id=u.id AND t.day LIKE ?) bw
       FROM users u LEFT JOIN packages p ON p.id=u.package_id LEFT JOIN users o ON o.id=u.owner_id LEFT JOIN domains d ON d.user_id=u.id AND d.type='main'
       WHERE u.uid IS NOT NULL AND (? OR u.owner_id=?) ORDER BY u.username""", m, adm, ctx.actor["id"])
@@ -260,9 +260,9 @@ def accounts_list(ctx):
 
 
 @api("accounts.create", role="reseller", write=True)
-def accounts_create(ctx, username, domain, password, email, package_id):
-    from . import web_sites
-    a = ctx.actor
+def accounts_create(ctx, username, domain, password, email, package_id, ip=""):
+    from . import ips, web_sites
+    a = ctx.actor; need(not ip or a["role"] == "admin", "Only administrators can choose the address", 403)
     if a["role"] == "reseller":
         n = q1("SELECT count(*) n FROM users WHERE owner_id=?", a["id"])["n"]
         need(a["reseller_accounts"] < 0 or n < a["reseller_accounts"], "You have reached your limit of %d accounts" % a["reseller_accounts"])
@@ -275,9 +275,10 @@ def accounts_create(ctx, username, domain, password, email, package_id):
     id = ex("INSERT INTO users(username,role,email,pw,uid,owner_id,package_id,shell,created) VALUES(?,?,?,?,?,?,?,?,?)", name, "user", email, "", uid, a["id"] if not ctx.root else None, p["id"], shell, int(time.time()))
     u = q1("SELECT * FROM users WHERE id=?", id)
     set_password(u, password); apply_quota(u)
+    if ip: ips.give(ctx, u, ip); u = q1("SELECT * FROM users WHERE id=?", id)
     web_sites.add_domain(ctx, u, dom, "main", "public_html")
     ctx.touch("ftp")
-    return {"id": id, "username": name, "domain": dom}
+    return {"id": id, "username": name, "domain": dom, "ip": user_ip(u)}
 
 
 @api("accounts.modify", role="reseller", write=True)

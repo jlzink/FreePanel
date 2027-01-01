@@ -106,7 +106,7 @@ step "Installing web, database, mail, DNS and FTP software (a few minutes)"
 apt_ install --no-install-recommends \
   apache2 apache2-utils libapache2-mpm-itk libapache2-mod-security2 modsecurity-crs ssl-cert \
   php-fpm php-cli php-mysql php-pgsql php-sqlite3 php-curl php-gd php-intl php-mbstring php-xml php-zip php-bcmath php-soap php$PHPV-imagick php-bz2 php-gmp \
-  mariadb-server mariadb-client bind9 bind9-utils bind9-dnsutils \
+  mariadb-server mariadb-client bind9 bind9-utils bind9-dnsutils iputils-ping \
   postfix libsasl2-modules dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve dovecot-managesieved rspamd pure-ftpd \
   roundcube-core roundcube-sqlite3 roundcube-plugins phpmyadmin \
   certbot openssl fail2ban python3-systemd ufw cron logrotate quota tzdata hostname \

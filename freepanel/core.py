@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS alert_out(id INTEGER PRIMARY KEY, channel TEXT, level
 CREATE TABLE IF NOT EXISTS stagings(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, domain_id INTEGER UNIQUE NOT NULL REFERENCES domains(id) ON DELETE CASCADE, staging_id INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE, top TEXT, dbs TEXT, www INTEGER, created INTEGER, pushed INTEGER, ready INTEGER);
 CREATE TABLE IF NOT EXISTS threats(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, path TEXT, level INTEGER, what TEXT, sha TEXT, state TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS scans(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, ts INTEGER, files INTEGER);
+CREATE TABLE IF NOT EXISTS ips(id INTEGER PRIMARY KEY, ip TEXT UNIQUE NOT NULL, node TEXT NOT NULL, shared INTEGER DEFAULT 0, managed INTEGER DEFAULT 0, label TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS conflicts(id INTEGER PRIMARY KEY, ts INTEGER, place TEXT, item TEXT);
 CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, user_id INTEGER, username TEXT, file TEXT, size INTEGER, ts INTEGER, kind TEXT);
 """
@@ -155,7 +156,7 @@ def init_db():
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     os.close(os.open(DB_PATH, os.O_CREAT | os.O_RDWR, 0o600))
     db().executescript(SCHEMA)
-    for t, c in (("backups", "added INTEGER"), ("backups", "parts TEXT")):     # columns newer than the first release
+    for t, c in (("backups", "added INTEGER"), ("backups", "parts TEXT"), ("users", "ip TEXT DEFAULT ''")):     # columns newer than the first release
         if c.split()[0] not in {r["name"] for r in q("SELECT name FROM pragma_table_info(?)", t)}: ex("ALTER TABLE %s ADD COLUMN %s" % (t, c))
 
 
@@ -175,6 +176,11 @@ def ex(sql, *a):
 def setting(key, default=""):
     r = q1("SELECT value FROM settings WHERE key=?", key)
     return r["value"] if r else default
+
+
+def user_ip(u):
+    """The address an account's sites and DNS use: its own, or the server's main one."""
+    return (u or {}).get("ip") or setting("ip")
 
 
 def passive():

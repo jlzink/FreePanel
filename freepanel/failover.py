@@ -16,7 +16,7 @@ STOP = ["apache2", "postfix", "dovecot", "pure-ftpd", "cron"]
 CNF = "/etc/mysql/mariadb.conf.d/98-freepanel-failover.cnf"
 SHARED = {"fo_auto": "0", "fo_wait": "180", "fo_every": "10", "fo_back": "1", "fo_stable": "30", "fo_semi": "1", "fo_wkey": "", "fo_wname": ""}
 LOCAL = {"hostname", "ip", "ip6", "resolver", "fs_quota", "acme_server", "alert_ping", "remote_mysql", "last_daily", "last_backup", "last_scan"}      # each server keeps its own
-TABLES = ["packages", "users", "api_tokens", "domains", "redirects", "dns", "mailboxes", "forwarders", "lists", "filters", "databases", "dbusers", "dbgrants", "dbhosts", "ftp", "apps", "installs", "repos", "ipblocks", "stagings", "threats", "traffic", "conflicts"]
+TABLES = ["ips", "packages", "users", "api_tokens", "domains", "redirects", "dns", "mailboxes", "forwarders", "lists", "filters", "databases", "dbusers", "dbgrants", "dbhosts", "ftp", "apps", "installs", "repos", "ipblocks", "stagings", "threats", "traffic", "conflicts"]
 VOLATILE = {"disk_used", "totp_last", "last_used"}
 SYSDB = "'mysql','information_schema','performance_schema','sys','phpmyadmin','test'"
 KEEPUSERS = "'root','mysql','mariadb.sys','debian-sys-maint','PUBLIC','','fp_repl'"
@@ -273,8 +273,11 @@ def unpair(ctx, confirm, keep=False):
             try: data.my("STOP SLAVE; RESET SLAVE ALL;")
             except PanelError: pass
             if was and not keep:
-                log("Removing the copied accounts and databases"); drop_databases(); d = export(); d["tables"] = {t: [r for r in rows if t == "users" and r["uid"] is None] for t, rows in d["tables"].items()}; d["cron"] = {}
+                log("Removing the copied accounts and databases"); drop_databases(); d = export(); d["tables"] = {t: [r for r in rows if t == "users" and r["uid"] is None or t == "ips" and r["node"] == setting("ip")] for t, rows in d["tables"].items()}; d["cron"] = {}
                 apply(d, log, True)
+            if role() == "standby" and state() == "live":      # the records still hold the main server's addresses, which were swapped as they were published
+                for r in addresses(q("SELECT * FROM dns WHERE type IN ('A','AAAA')")): ex("UPDATE dns SET value=? WHERE id=?", r["value"], r["id"])
+            ex("DELETE FROM ips WHERE node!=?", setting("ip")); ex("UPDATE users SET ip='' WHERE ip!='' AND ip NOT IN (SELECT ip FROM ips)")
             authorize("", set())
             for k in [r["key"] for r in q("SELECT key FROM settings WHERE key LIKE 'fo\\_%' ESCAPE '\\'")]: ex("DELETE FROM settings WHERE key=?", k)
             shutil.rmtree(FDIR, ignore_errors=True); gates(False)
@@ -1033,10 +1036,12 @@ def addresses(recs):
     """Published records name whichever server is live, change quickly, and let both servers send mail."""
     p = peer()
     if not p: return recs
-    a, b = (p, {"ip": setting("ip"), "ip6": setting("ip6")}); live, off = ((b, a) if state() == "live" else (a, b)); out = []
+    a, b = (p, {"ip": setting("ip"), "ip6": setting("ip6")}); live, off = ((b, a) if state() == "live" else (a, b)); out = []; extra = {r["ip"]: r["node"] for r in q("SELECT ip,node FROM ips")}
     for r in recs:
         r = dict(r); k = {"A": "ip", "AAAA": "ip6"}.get(r["type"])
-        if k and r["value"] in {live[k], off[k]} - {""}:
+        if k == "ip" and r["value"] in extra:      # an address of one server only: the other answers on its main one
+            r.update(value=r["value"] if extra[r["value"]] == live["ip"] else live["ip"], ttl=min(r["ttl"] or 300, 300))
+        elif k and r["value"] in {live[k], off[k]} - {""}:
             if not live[k]: continue
             r.update(value=live[k], ttl=min(r["ttl"] or 300, 300))
         elif r["type"] == "TXT" and r["value"].startswith("v=spf1 "):

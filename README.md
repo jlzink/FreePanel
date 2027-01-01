@@ -44,6 +44,7 @@ The panel uses its own certificate until the hostname points at the server, so e
 - Accounts, packages, limits, suspension, resellers, signing in as an account
 - Services, updates, PHP versions, firewall, blocked addresses, mail queue, processes, logs
 - Scheduled and off-site backups, branding, server settings
+- Several IPv4 addresses on one server: give an account a dedicated address, or share extra ones. Single addresses, ranges and blocks are added in one step, after checking that no other machine uses them
 - Accounts moved in from cPanel, Plesk, Virtualmin and Webmin backups: files, email, databases, domains, DNS and scheduled tasks. PostgreSQL databases stay PostgreSQL, and databases from old MySQL versions are adjusted for MariaDB. Webmin backups hold no databases, and website files only if they were included
 - Staging copies of a site and its database, pushed back to the live site when ready
 - Nightly malware scan with quarantine, light enough for small servers
@@ -94,11 +95,12 @@ Optional. Install FreePanel on a second, empty server, best at another provider,
 - When the failed server returns, it starts on hold. New rows, edits, emails and files it had not sent yet are brought in, and rows that were changed on both sides are listed for you to decide. Then it becomes the main server again.
 - DNS follows by itself with Cloudflare connected, or when the domains use the two servers as their nameservers. Otherwise you change it yourself.
 - PostgreSQL databases are copied whole, and changes since the last copy are not merged. MariaDB tables without a primary key are copied but not merged.
+- Extra IP addresses belong to one server. While the other one is live, accounts with a dedicated address use that server's main address.
 - It does not replace backups: what is deleted on one server is soon deleted on the other.
 
 ## Not included
 
-Compared with cPanel, there is no Web Disk (WebDAV), calendar and contacts server, Mailman-style mailing lists, BoxTrapper, sender rewriting (SRS) for forwarded mail, or way to change an account's main domain. Disk limits are checked by the panel, and enforced by the system only when the filesystem has user quotas turned on.
+Compared with cPanel, there is no Web Disk (WebDAV), calendar and contacts server, Mailman-style mailing lists, BoxTrapper, sender rewriting (SRS) for forwarded mail, outgoing email from an account's dedicated IP address, or way to change an account's main domain. Disk limits are checked by the panel, and enforced by the system only when the filesystem has user quotas turned on.
 
 ## Development
 

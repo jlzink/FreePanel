@@ -10,11 +10,14 @@ def _add(did, name, type, value, prio=None, system=""):
     ex("INSERT INTO dns(domain_id,name,type,value,ttl,prio,system) VALUES(?,?,?,?,?,?,?)", did, name, type, value, 3600, prio, system)
 
 
+def address(did): return user_ip(q1("SELECT u.ip FROM users u JOIN domains d ON d.user_id=u.id WHERE d.id=?", did))
+
+
 def add_default_records(did, name):
     from . import mail
-    ip, ip6 = setting("ip"), setting("ip6")
+    ip, ip6, at = setting("ip"), setting("ip6"), address(did)
     for n in ("@", "mail"):
-        _add(did, n, "A", ip, system="default")
+        _add(did, n, "A", at, system="default")
         if ip6: _add(did, n, "AAAA", ip6, system="default")
     for n in ("www", "ftp", "webmail"):
         _add(did, n, "CNAME", "@", system="default")
@@ -26,7 +29,7 @@ def add_default_records(did, name):
 
 def add_sub_records(parent, name):
     label = name[: -len(parent["name"]) - 1]
-    _add(parent["id"], label, "A", setting("ip"), system="sub:" + name)
+    _add(parent["id"], label, "A", address(parent["id"]), system="sub:" + name)
     if setting("ip6"): _add(parent["id"], label, "AAAA", setting("ip6"), system="sub:" + name)
 
 

@@ -6,7 +6,7 @@ import json, os, re, shutil, socket, threading, time, traceback, urllib.error, u
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from .core import *
-from . import system, web_sites
+from . import ips, system, web_sites
 
 SETTINGS = {"alert_on": "1", "alert_email": "", "alert_from": "", "alert_phone": "", "alert_ping": "", "alert_disk": "85"}
 STRIKES = 3                       # checks in a row before a stopped service counts, so restarts and updates stay quiet
@@ -111,7 +111,7 @@ def check_failover():
     return failover.check()
 
 
-CHECKS = [("failover:", 60, check_failover), ("disk:", 60, check_disk), ("service:", 0, check_services), ("backup", 60, check_backups), ("cert:", 3600, check_certs), ("mail", 300, check_mail), ("cloudflare", 60, check_cloudflare), ("malware:", 120, check_malware)]
+CHECKS = [("failover:", 60, check_failover), ("disk:", 60, check_disk), ("service:", 0, check_services), ("ip:", 60, ips.check), ("backup", 60, check_backups), ("cert:", 3600, check_certs), ("mail", 300, check_mail), ("cloudflare", 60, check_cloudflare), ("malware:", 120, check_malware)]
 _ran = {}
 
 

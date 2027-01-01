@@ -3,7 +3,7 @@ Each section makes its own hosting account, so sections can run side by side."""
 import base64, ftplib, hashlib, hmac, http.client, imaplib, json, os, re, smtplib, socket, ssl, struct, subprocess, sys, threading, time, traceback, urllib.parse
 from email.message import EmailMessage
 CTX = ssl._create_unverified_context(); PW = "Test-Passw0rd-1"; UPW = "Tenant-Passw0rd-2"
-IP = subprocess.run("ip -4 -o addr show eth0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'", shell=True, capture_output=True, text=True).stdout.strip()
+IP = subprocess.run("ip -4 -o addr show eth0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p' | head -1", shell=True, capture_output=True, text=True).stdout.strip()
 RES = []
 
 
@@ -657,6 +657,52 @@ def install_app(ad, app, i, path=""):
 
 for _i, _a in enumerate("wordpress joomla drupal backdrop grav phpbb flarum mybb mediawiki dokuwiki opencart moodle nextcloud piwigo matomo osticket freshrss".split()): globals()["t_app_" + _a] = lambda ad, a=_a, i=_i: install_app(ad, a, i, "blog" if a == "wordpress" else "")
 
+
+
+def t_ips(ad):
+    """Needs a server whose main address is on its network card, like most VPSs."""
+    import ipaddress
+    old = ad.do("admin.settings").get("ip"); old = ad.do("admin.ips")["main"]
+    for a in ad.do("accounts.list"):
+        if a["ip"]: ad.do("admin.ip_assign", id=a["id"], ip="")
+    for i in ad.do("admin.ips")["ips"]: ad.do("admin.ip_remove", id=i["id"])
+    if old != IP: ad.do("admin.settings_save", ip=IP)
+    r = ad.do("admin.ips"); ok("main address is on the card", r["main"] == IP and not r["nat"], r)
+    n = ipaddress.ip_network(json.loads(sh("ip -j -4 addr show eth0").stdout)[0]["addr_info"][0]["local"] + "/24", strict=False); gw = sh("ip -4 route show default | awk '{print $3}'").stdout.strip()
+    A, B, C = [str(x) for x in list(n.hosts())[200:240] if str(x) not in (IP, gw)][:3]; rng = A + "-" + B.split(".")[-1]
+    on = lambda i: i in sh("ip -4 addr show eth0").stdout
+    for bad in ("nonsense", "1.2.3.0/16", "127.0.0.1", "224.0.0.1", "1.2.3.9-5", "::1", ""): ok("refuses %r" % bad, "error" in ad("admin.ip_add", addresses=bad))
+    ok("refuses the main address", "already listed" in ad("admin.ip_add", addresses=IP).get("error", "")); ok("refuses an address in use", "another machine" in ad("admin.ip_add", addresses=gw).get("error", ""))
+    r = ad.do("admin.ip_add", addresses=rng + " " + gw, label="block"); ok("range added, used address left out", r["added"] == [A, B] and r["skipped"] == [[gw, "another machine uses it"]], r); ok("addresses are on the card", on(A) and on(B))
+    L = {i["ip"]: i for i in ad.do("admin.ips")["ips"]}; ok("internet reached through it", ad.do("admin.ip_check", id=L[A]["id"])["ok"])
+    sh("ip addr add %s/32 dev eth0" % C); ok("finds an address already set up", C in ad.do("admin.ips")["found"]); ad.do("admin.ip_add", addresses=C, shared=True); L = {i["ip"]: i for i in ad.do("admin.ips")["ips"]}; ok("it is listed but not managed", L[C]["managed"] == 0 and L[C]["shared"] == 1)
+    p = account(ad, "tips", "ips.test"); p2 = account(ad, "tipsb", "ipsb.test"); put(p, "public_html/index.html", "DEDICATED"); put(p2, "public_html/index.html", "OTHER")
+    sub = p.do("domains.add", type="sub", name="aaa", parent=p.main); p.do("dns.save", domain_id=p.main, name="extra", type="A", value=IP); p.do("dns.save", domain_id=p.main, name="away", type="A", value="198.51.100.7")
+    ad.do("admin.ip_assign", id=p.id, ip=A)
+    def at(ip, host, tls=False):
+        c = http.client.HTTPSConnection(ip, 443, context=CTX, timeout=20) if tls else http.client.HTTPConnection(ip, 80, timeout=20); c.request("GET", "/", headers={"Host": host}); return c.getresponse().read().decode("utf-8", "replace")
+    dig = lambda n: sh("dig +short @127.0.0.1 %s A" % n).stdout.split()
+    time.sleep(1); ok("bare address shows the site", "DEDICATED" in at(A, A)); ok("and over https", "DEDICATED" in at(A, A, True)); ok("main domain wins over a subdomain", "DEDICATED" in at(A, "unknown.example")); ok("site still answers on the main address", "DEDICATED" in at(IP, "ips.test"))
+    ok("other accounts don't answer there", "OTHER" not in at(A, "ipsb.test")); ok("other accounts are unaffected", "OTHER" in at(IP, "ipsb.test")); ok("main address by number shows no account", not re.search("DEDICATED|OTHER", at(IP, IP)))
+    ok("DNS moved", dig("ips.test") == [A] and dig("mail.ips.test") == [A] and dig("aaa.ips.test") == [A] and dig("extra.ips.test") == [A], (dig("ips.test"), dig("aaa.ips.test"))); ok("unrelated record kept", dig("away.ips.test") == ["198.51.100.7"]); ok("account sees its address", p.do("me.info")["ip"] == A and p.do("domains.list")["ip"] == A)
+    ok("SPF still names the sending address", "ip4:" + IP in sh("dig +short @127.0.0.1 ips.test TXT").stdout); p.do("domains.add", type="addon", name="ipsadd.test"); ok("new domains start on it", dig("ipsadd.test") == [A], dig("ipsadd.test"))
+    ok("dedicated means one account", "dedicated" in ad("admin.ip_assign", id=p2.id, ip=A).get("error", "")); ok("unknown address refused", "error" in ad("admin.ip_assign", id=p2.id, ip="198.51.100.9")); ok("accounts can't choose", p("admin.ip_assign", id=p.id, ip=B).get("code") == 403 and p("admin.ips").get("code") == 403)
+    ok("used address can't be removed", "still used" in ad("admin.ip_remove", id=L[A]["id"]).get("error", ""))
+    ad.do("admin.ip_assign", id=p2.id, ip=C); pk = ad.do("packages.list")["packages"][0]["id"]
+    for a in ad.do("accounts.list"):
+        if a["username"] == "tipsc": ad.do("accounts.delete", id=a["id"], confirm="tipsc")
+    r = ad.do("accounts.create", username="tipsc", domain="ipsc.test", password=UPW, email="o@example.com", package_id=pk, ip=C); ok("created on a shared address", r["ip"] == C and dig("ipsc.test") == [C], r); ok("two accounts share it", "OTHER" in at(C, "ipsb.test") and "ipsc.test" in at(C, "ipsc.test")); ok("shared address by number shows no account", "OTHER" not in at(C, C) and "public_html" not in at(C, C))
+    ok("shared with two can't become dedicated", "Several" in ad("admin.ip_save", id=L[C]["id"], shared=False).get("error", "")); ad.do("accounts.delete", id=r["id"], confirm="tipsc"); time.sleep(1); ad.do("admin.ip_save", id=L[C]["id"], shared=False); ok("one left, now dedicated", "OTHER" in at(C, C)); ad.do("admin.ip_save", id=L[C]["id"], shared=True)
+    b = ad.job("admin.backup_now", id=p.id); ok("backup", b["status"] == "done", b); ad.do("accounts.delete", id=p.id, confirm="tips"); time.sleep(1); ok("deleting frees the address", not [i for i in ad.do("admin.ips")["ips"] if i["ip"] == A][0]["accounts"])
+    f = [x for x in ad.do("admin.backups")["backups"] if x["username"] == "tips"][0]; r = ad.job("admin.backup_restore", id=f["id"]); ok("restored to the same address", r["status"] == "done" and dig("ips.test") == [A] and "DEDICATED" in at(A, A), r)
+    x = [a for a in ad.do("accounts.list") if a["username"] == "tips"][0]; ad.do("accounts.delete", id=x["id"], confirm="tips"); time.sleep(1); ad.do("admin.ip_assign", id=p2.id, ip=A); r = ad.job("admin.backup_restore", id=f["id"]); ok("address taken meanwhile: restored on the main one", r["status"] == "done" and dig("ips.test") == [IP], (r, dig("ips.test")))
+    sh("ip addr del %s/32 dev eth0; ip addr del %s/32 dev eth0" % (A, B)); ok("lost addresses come back", any(time.sleep(1) or (on(A) and on(B)) for _ in range(45)))
+    ad.do("admin.ip_assign", id=p2.id, ip=""); ok("back to the main address", dig("ipsb.test") == [IP] and "OTHER" in at(IP, "ipsb.test"))
+    for i in ad.do("admin.ips")["ips"]: ad.do("admin.ip_remove", id=i["id"])
+    time.sleep(1); ok("removed from the card", not on(A) and not on(B)); ok("address FreePanel didn't set up is left alone", on(C)); sh("ip addr del %s/32 dev eth0" % C)
+    for a in ad.do("accounts.list"):
+        if a["username"] in ("tips", "tipsb"): ad.do("accounts.delete", id=a["id"], confirm=a["username"])
+    if old != IP: ad.do("admin.settings_save", ip=old)
 
 
 def t_letsencrypt(ad):

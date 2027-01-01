@@ -261,7 +261,7 @@ def save_settings(ctx, rclone_conf=None, **v):
         need(k in SETTINGS, "Unknown setting"); x = str(x).strip()
         if k == "hostname": x = v_domain(x, "Hostname"); need(x == old["hostname"] or not setting("fo_role"), "End the pairing with the other server before changing the hostname"); need(not q1("SELECT 1 FROM domains WHERE name=?", x), "The hostname must differ from hosted domains; use a name such as server.example.com")
         elif k in ("ns1", "ns2"): x = v_domain(x, "Nameserver") if x or k == "ns1" else ""
-        elif k == "ip": x = v_ip(x, False); need(x == old["ip"] or not setting("fo_role"), "End the pairing with the other server before changing the address"); need(":" not in x, "Enter an IPv4 address")
+        elif k == "ip": x = v_ip(x, False); need(x == old["ip"] or not setting("fo_role"), "End the pairing with the other server before changing the address"); need(":" not in x, "Enter an IPv4 address"); need(not q1("SELECT 1 FROM ips WHERE ip=?", x), "%s is listed under IP Addresses. Remove it there first" % x)
         elif k in ("ip6", "resolver"): x = v_ip(x, False) if x else ""
         elif k == "admin_email": x = v_email(x) if x else ""
         elif k == "acme_server": x = v_url(x, "ACME server") if x else ""
@@ -273,8 +273,9 @@ def save_settings(ctx, rclone_conf=None, **v):
         set_setting(k, x)
     if rclone_conf: write_if_changed(ETC + "/rclone.conf", rclone_conf.replace("\r", "") + "\n", 0o600)
     new = {k: setting(k) for k in SETTINGS}; diff = {k for k in SETTINGS if old[k] != new[k]}
-    if "ip" in diff: ex("UPDATE dns SET value=? WHERE type='A' AND value=?", new["ip"], old["ip"]); ex("UPDATE dns SET value=replace(value,'ip4:'||?,'ip4:'||?) WHERE type='TXT' AND value LIKE 'v=spf1%'", old["ip"], new["ip"])
+    if "ip" in diff: ex("UPDATE ips SET node=? WHERE node=?", new["ip"], old["ip"]); ex("UPDATE dns SET value=? WHERE type='A' AND value=?", new["ip"], old["ip"]); ex("UPDATE dns SET value=replace(value,'ip4:'||?,'ip4:'||?) WHERE type='TXT' AND value LIKE 'v=spf1%'", old["ip"], new["ip"])
     if diff & {"ip", "ns1", "ns2"}: ctx.touch("dns")
+    if "ip" in diff: ctx.touch("web")
     if diff & {"admin_email", "ip6", "hostname"}: ctx.touch("mail")
     if "hostname" in diff:
         def host():
@@ -436,9 +437,11 @@ def ipblock_delete(ctx, id): ex("DELETE FROM ipblocks WHERE id=?", own("ipblocks
 
 # ---------------------------------------------------------------- scheduler
 def scheduler():
-    from . import backup, files
+    from . import backup, files, ips
     last = {"traffic": 0, "disk": 0, "ssl": 0}
     while True:
+        try: ips.ensure()
+        except Exception: traceback.print_exc()
         for name, every, fn in (("traffic", 300, account_traffic), ("disk", 1800, update_disk), ("ssl", 3600, web_sites.autossl)):
             if passive(): break
             if time.time() - last[name] > every:

@@ -211,9 +211,11 @@ def recreate(ctx, meta, actor):
     pk = None
     if meta["package"]:
         r = q1("SELECT id FROM packages WHERE name=?", meta["package"]["name"]); pk = r["id"] if r else ex("INSERT INTO packages(name,limits) VALUES(?,?)", meta["package"]["name"], meta["package"]["limits"])
+    own = m.get("ip") or ""; r = q1("SELECT * FROM ips WHERE ip=? AND node=?", own, setting("ip")); at = own if r and (r["shared"] or not q1("SELECT 1 FROM users WHERE ip=?", own)) else ""
+    moved = {own: at or setting("ip"), meta["ip"]: setting("ip")}
     uid = accounts.create_system_user(ctx, name, m["shell"])
     if m["syspw"]: run(["chpasswd", "-e"], input="%s:%s\n" % (name, m["syspw"]))
-    id = ex("INSERT INTO users(username,role,email,pw,syspw,uid,package_id,shell,totp,totp_on,prefs,created,reseller_accounts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", name, m["role"] if m["role"] in ("user", "reseller") else "user", m["email"], m["pw"], m["syspw"], uid, pk, m["shell"], m["totp"], m["totp_on"], m["prefs"], int(time.time()), m.get("reseller_accounts", 0))
+    id = ex("INSERT INTO users(username,role,email,pw,syspw,uid,package_id,shell,totp,totp_on,prefs,created,reseller_accounts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", name, m["role"] if m["role"] in ("user", "reseller") else "user", m["email"], m["pw"], m["syspw"], uid, pk, m["shell"], m["totp"], m["totp_on"], m["prefs"], int(time.time()), m.get("reseller_accounts", 0)); ex("UPDATE users SET ip=? WHERE id=?", at, id)
     for t in TABLES:
         cols = [c["name"] for c in q("SELECT name FROM pragma_table_info(?)", t)]
         for r in R.get(t, []):
@@ -221,7 +223,7 @@ def recreate(ctx, meta, actor):
             if "user_id" in r: r["user_id"] = id
             for k, ref in REFS.items():
                 if r.get(k): r[k] = ids.get((ref, r[k]))
-            if t == "dns": r["value"] = r["value"].replace(meta["ip"], setting("ip")) if r["type"] in ("A", "TXT") else r["value"]
+            if t == "dns": r["value"] = moved.get(r["value"], r["value"]) if r["type"] == "A" else r["value"].replace(meta["ip"], setting("ip")) if r["type"] == "TXT" else r["value"]
             if t == "apps" and q1("SELECT 1 FROM apps WHERE port=?", r["port"]): used = {x["port"] for x in q("SELECT port FROM apps")}; r["port"] = next(p for p in range(20000, 30000) if p not in used)
             ids[t, old] = ex("INSERT INTO %s(%s) VALUES(%s)" % (t, ",".join(r), ",".join("?" * len(r))), *r.values())
     for k, v in meta["files"].items():

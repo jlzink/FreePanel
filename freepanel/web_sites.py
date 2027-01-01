@@ -196,9 +196,13 @@ def vhost_conf(user, d):
 def sync_web():
     want = {}
     users = {u["id"]: u for u in q("SELECT * FROM users")}
+    only = {r["ip"] for r in q("SELECT ip FROM ips WHERE shared=0 AND node=?", setting("ip"))}
     for d in q("SELECT * FROM domains WHERE type!='alias'"):
         d["settings"] = json.loads(d["settings"] or "{}")
-        want["site-%s.conf" % d["name"]] = vhost_conf(users[d["user_id"]], d)
+        u, c = users[d["user_id"]], vhost_conf(users[d["user_id"]], d)
+        if u["ip"] in only: c = re.sub(r"(?m)^<VirtualHost \*:(80|443)>$", r"<VirtualHost %s:\1 *:\1>" % u["ip"], c)
+        # The first site listed for an address answers there when no name matches, so an account's main domain sorts first
+        want["site-%s%s.conf" % ("-" if u["ip"] in only and d["type"] == "main" else "", d["name"])] = c
     changed = prune(A2, want, "site-", ".conf")
     for n, c in want.items():
         changed |= write_if_changed(A2 + "/" + n, c)
@@ -260,7 +264,7 @@ def domains_list(ctx):
     for d in q("SELECT d.*, p.name parent, (SELECT sum(bytes) FROM traffic t WHERE t.domain_id=d.id AND day LIKE ?) traffic FROM domains d LEFT JOIN domains p ON p.id=d.parent_id WHERE d.user_id=? ORDER BY d.type!='main', d.name", month, ctx.user["id"]):
         d["settings"] = json.loads(d["settings"] or "{}")
         out.append(d)
-    return {"domains": out, "php": php_versions(), "ip": setting("ip")}
+    return {"domains": out, "php": php_versions(), "ip": user_ip(ctx.user)}
 
 
 @api("domains.add", write=True)
@@ -415,9 +419,12 @@ def ssl_list(ctx):
 CERTBOT = threading.Lock()
 
 
+def address_of(d): return user_ip(q1("SELECT ip FROM users WHERE id=?", d["user_id"]))
+
+
 def points_here(name):
     """Does public DNS send this name here? Asks a public resolver, as the certificate authority will."""
-    ours = {setting("ip"), setting("ip6")} - {""}
+    ours = ({setting("ip"), setting("ip6")} | {r["ip"] for r in q("SELECT ip FROM ips WHERE node=?", setting("ip"))}) - {""}
     for server in (["@" + (setting("resolver") or "1.1.1.1")], []):
         p = run(["dig", "+short", "+time=2", "+tries=1"] + server + [name, "A", name, "AAAA"], check=False, timeout=15)
         got = {l.strip() for l in p.stdout.splitlines() if re.fullmatch(r"[0-9.]+|[0-9a-f:]+", l.strip())}
@@ -439,8 +446,8 @@ def issue(d, log, redirect=None):
     need(setting("le_agree") == "1", "An administrator must accept the Let's Encrypt terms in Server settings first")
     want = wanted(d); names = [n for n in want if points_here(n)]; retry = 0
     if len(names) < len(want):
-        log("Leaving out names that do not point to %s yet: %s" % (setting("ip"), ", ".join(n for n in want if n not in names)))
-    need(d["name"] in names, "%s does not point to this server (%s) yet. Update its DNS, then try again" % (d["name"], setting("ip")))
+        log("Leaving out names that do not point to %s yet: %s" % (address_of(d), ", ".join(n for n in want if n not in names)))
+    need(d["name"] in names, "%s does not point to this server (%s) yet. Update its DNS, then try again" % (d["name"], address_of(d)))
     log("Requesting a certificate for " + ", ".join(names))
     try: certbot(d["name"], names, log)
     except PanelError:
@@ -492,7 +499,7 @@ def issue_many(ds, log, redirect=None):
         if fresh(d) or d["settings"].get("ssl") == "custom": continue
         log("== " + d["name"]); lines = []
         def both(x): lines.append(str(x)); log(x)
-        if not points_here(d["name"]): waiting += 1; log("Waiting: it does not point to %s yet" % setting("ip")); continue
+        if not points_here(d["name"]): waiting += 1; log("Waiting: it does not point to %s yet" % address_of(d)); continue
         try: issue(d, both, redirect); good += 1
         except PanelError as e: bad += 1; log("Failed: %s" % e); note_failure(d, "%s. %s" % (e, " ".join(lines[-4:])), 12)
     log("%d secured, %d waiting for DNS, %d failed." % (good, waiting, bad)); need(not bad, "Some certificates could not be issued")
@@ -501,7 +508,7 @@ def issue_many(ds, log, redirect=None):
 @api("ssl.check")
 def ssl_check(ctx, id):
     d = own_domain(id, ctx)
-    return {"ip": setting("ip"), "agreed": setting("le_agree") == "1", "names": [{"name": n, "ok": points_here(n)} for n in wanted(d)]}
+    return {"ip": user_ip(ctx.user), "agreed": setting("le_agree") == "1", "names": [{"name": n, "ok": points_here(n)} for n in wanted(d)]}
 
 
 @api("ssl.issue_all", audit=True)
